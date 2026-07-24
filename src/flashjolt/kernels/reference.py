@@ -22,7 +22,14 @@ paths (full single-shot einsum + whole-array `unpack()` vs. per-kv-head
 per-block slicing + `unpack_block()`), so that comparing them is a real
 cross-check and not a self-consistency tautology.
 
-Dtype policy: fp32 throughout (see `layout.py` module docstring).
+Dtype policy: fp32 COMPUTE throughout (see `layout.py` module docstring).
+`TuckerGroupFactors.core`/`.token_factor`/`.feature_factor` are bf16 STORAGE
+(2026-07 bf16 batch); both reconstruction entry points below upcast them to
+fp32 at the top of the function, before any matmul/einsum, so this module's
+own arithmetic and its tight-tolerance-oracle status are unaffected --
+everything downstream of the upcast is byte-for-byte the same fp32
+computation as before the storage change. `ResidualPayload`/`AttentionInputs`
+are untouched fp32 (only the Tucker factors moved to bf16 storage).
 """
 
 from __future__ import annotations
@@ -88,9 +95,14 @@ def reconstruct_dense(
     below) to get the post-RoPE K actually used in attention. V needs no
     RoPE.
     """
-    core_slot = tucker.core[slot]  # (kv_heads, token_rank, feature_rank)
+    # Compute-entry upcast: `tucker.core`/`.token_factor`/`.feature_factor`
+    # are bf16 storage (see module docstring); einsum requires matching
+    # dtypes across operands, so upcast to fp32 here before any arithmetic.
+    core_slot = tucker.core[slot].to(torch.float32)  # (kv_heads, token_rank, feature_rank)
+    token_factor32 = tucker.token_factor.to(torch.float32)
+    feature_factor32 = tucker.feature_factor.to(torch.float32)
     low = torch.einsum(
-        "tr,hrf,df->htd", tucker.token_factor, core_slot, tucker.feature_factor
+        "tr,hrf,df->htd", token_factor32, core_slot, feature_factor32
     )
     if residual is not None and residual.bits > 0:
         n_kv, T, head_dim = residual.orig_shape
@@ -144,9 +156,12 @@ def _reconstruct_block(
     by `(t_end - t_start, head_dim)` (see the instrumentation test in
     `tests/test_flashjolt_reference.py` that monkeypatches this function).
     """
-    core_slot_head = tucker.core[slot, kv_head]  # (token_rank, feature_rank)
-    U_T_blk = tucker.token_factor[t_start:t_end]  # (blk, token_rank)
-    low = U_T_blk @ core_slot_head @ tucker.feature_factor.T  # (blk, head_dim)
+    # Compute-entry upcast (see module docstring): tucker.core/.token_factor/
+    # .feature_factor are bf16 storage; matmul requires matching dtypes.
+    core_slot_head = tucker.core[slot, kv_head].to(torch.float32)  # (token_rank, feature_rank)
+    U_T_blk = tucker.token_factor[t_start:t_end].to(torch.float32)  # (blk, token_rank)
+    feature_factor32 = tucker.feature_factor.to(torch.float32)
+    low = U_T_blk @ core_slot_head @ feature_factor32.T  # (blk, head_dim)
     if residual is not None and residual.bits > 0:
         n_kv, T, head_dim = residual.orig_shape
         block_len = t_end - t_start

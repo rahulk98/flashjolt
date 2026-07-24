@@ -57,7 +57,20 @@ CPU reference came back with max abs diff ~2e-5 against reconstructed values
 with abs max ~126 (see notes.md) -- consistent with ordinary fp32
 summation-order noise, not TF32's ~1e-3-relative-scale rounding.
 
-Dtype policy: fp32 throughout, matching `layout.py`/`reference.py`.
+Dtype policy: fp32 COMPUTE throughout, matching `layout.py`/`reference.py`.
+`TuckerGroupFactors.core`/`.token_factor`/`.feature_factor` are bf16 STORAGE
+(2026-07 bf16 batch, `layout.py`'s Dtype policy section) -- every `tl.load`
+of one of these three pointers below is already immediately followed by
+`.to(tl.float32)` (Triton infers the pointer's element type from the actual
+tensor object passed at kernel launch, so a bf16 tensor loads as bf16 lanes
+and upcasts on that `.to(tl.float32)` exactly like an fp32 tensor's load is a
+no-op cast); no kernel-body change was needed for the bf16 storage cast to
+be safe here. `input_precision="ieee"` and fp32 accumulation are unaffected
+-- only the resting storage of these three tensors is smaller. Residual
+`scale`/`rotation` and the dense decode tail stay fp32, unchanged. NOT
+exercised on this CPU-only Mac session (Triton requires CUDA); the A100 pass
+must confirm the Triton dispatch path end-to-end with real bf16 factor
+tensors (see this batch's verification report).
 
 Dependency note: same as `triton_unpack.py` -- `triton` ships with the
 CUDA torch wheel on orion; do not add it to requirements.txt/pyproject.toml

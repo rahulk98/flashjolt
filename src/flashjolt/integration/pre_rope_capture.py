@@ -39,7 +39,10 @@ class PreRoPECapture:
     def __init__(self, model: "PreTrainedModel"):
         self.model = model
         self.attn_layers = _get_attention_layers(model)
-        self.num_kv_heads = model.config.num_key_value_heads
+        # MHA models (e.g. LLaMA-2) may not define num_key_value_heads at all;
+        # fall back to num_attention_heads (every KV head is its own group).
+        self.num_kv_heads = int(getattr(model.config, "num_key_value_heads", None)
+                                or model.config.num_attention_heads)
         head_dim = getattr(model.config, "head_dim", None)
         if head_dim is None:
             head_dim = model.config.hidden_size // model.config.num_attention_heads

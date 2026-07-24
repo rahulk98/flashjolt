@@ -103,6 +103,7 @@ from typing import Callable
 
 import torch
 
+from ..errors import FusedFallbackError
 from ..kernels import kernel as _kernel
 from ..kernels.triton_unpack import TRITON_AVAILABLE
 from .compressed_cache import CompressedKVCache
@@ -117,6 +118,17 @@ logger = logging.getLogger(__name__)
 _VALIDATED_PARAM_NAMES = ("hidden_states", "position_embeddings", "attention_mask", "past_key_values")
 
 
+_VALIDATED_TRANSFORMERS_VERSION = "5.5.4"
+
+
+def _installed_transformers_version() -> str:
+    try:
+        import transformers
+        return transformers.__version__
+    except Exception:  # pragma: no cover - transformers missing entirely
+        return "<not importable>"
+
+
 def _signature_check(forward: Callable) -> tuple[bool, str]:
     try:
         sig = inspect.signature(forward)
@@ -124,13 +136,22 @@ def _signature_check(forward: Callable) -> tuple[bool, str]:
         return False, f"could not inspect attention forward signature: {exc}"
     params = list(sig.parameters.values())
     names = tuple(p.name for p in params[: len(_VALIDATED_PARAM_NAMES)])
+    version_note = (
+        f"this adapter is validated against transformers=={_VALIDATED_TRANSFORMERS_VERSION} "
+        f"(installed: {_installed_transformers_version()}). Install 'flashjolt[hf]' for a "
+        "compatible version, or use fused='off' for the dense reconstruction path."
+    )
     if names != _VALIDATED_PARAM_NAMES:
         return False, (
             f"attention forward signature starts with {names!r}, expected the "
-            f"validated transformers 5.5.4 order {_VALIDATED_PARAM_NAMES!r}"
+            f"validated transformers {_VALIDATED_TRANSFORMERS_VERSION} order "
+            f"{_VALIDATED_PARAM_NAMES!r}; {version_note}"
         )
     if not params or params[-1].kind != inspect.Parameter.VAR_KEYWORD:
-        return False, "attention forward signature has no trailing **kwargs parameter"
+        return False, (
+            "attention forward signature has no trailing **kwargs parameter; "
+            f"{version_note}"
+        )
     return True, ""
 
 
@@ -178,6 +199,11 @@ class _RuntimeState:
     latched_fused: bool | None = None
     latch_reason: str = ""
     factor_cache: dict = field(default_factory=dict)
+    # When True, the wrapped forward raises `FusedFallbackError` the instant
+    # the per-prompt preflight latch decision comes back False, instead of
+    # silently falling back to dense reconstruction for that prompt (set from
+    # `CompressedCacheConfig.fused == "require"` -- see `install()`).
+    strict: bool = False
 
 
 class FlashJoltInstallation:
@@ -361,6 +387,17 @@ def _make_wrapped_forward(attn_module, layer_idx: int, state: _RuntimeState, ori
                     logger.info("FlashJoLT fused decode ENABLED for this prompt (%d layers)", state.num_layers)
                 else:
                     logger.info("FlashJoLT fused decode DISABLED for this prompt (dense fallback): %s", reason)
+                # strict=True (fused="require"): a silent fallback to dense
+                # is exactly the failure mode `fused="require"` exists to
+                # rule out. Raise on the FIRST latch decision for this
+                # prompt -- never per-layer, never per-step (see the class
+                # docstring on `latched_fused`) -- so the caller gets a hard
+                # failure instead of an unenforced, silently-degraded run.
+                # Nothing above or below this point catches
+                # `FusedFallbackError`, so it propagates uncaught out of this
+                # wrapped forward call.
+                if state.strict and not ok:
+                    raise FusedFallbackError(reason)
 
         if cache._phase != "compressed" or not state.latched_fused:
             return original_forward(
@@ -381,8 +418,8 @@ def _make_wrapped_forward(attn_module, layer_idx: int, state: _RuntimeState, ori
                 f"({past_key_values!r}) is not the cache this installation is bound "
                 "to; refusing to attend over or mutate a different cache while "
                 "latched to the fused path for another prompt. This usually means a "
-                "previous CompressedKVCache built with use_fused_decode=True was not "
-                "detach()ed, so its adapter still owns this module's forward -- call "
+                "previous CompressedKVCache built with fused='auto' or fused='require' "
+                "was not detach()ed, so its adapter still owns this module's forward -- call "
                 "detach() on that cache (or build the next fused cache, which "
                 "uninstalls the stale one via the install() idempotency guard)."
             )
@@ -405,12 +442,18 @@ def _make_wrapped_forward(attn_module, layer_idx: int, state: _RuntimeState, ori
     return wrapped_forward
 
 
-def install(model, cache: CompressedKVCache) -> FlashJoltInstallation:
+def install(model, cache: CompressedKVCache, strict: bool = False) -> FlashJoltInstallation:
     """Wrap every attention module instance in `model.model.layers` with the
     FlashJoLT fused-decode-attention adapter, bound to `cache`. Call BEFORE
     `model.generate(..., past_key_values=cache)`. See module docstring for
     the full state machine; `.uninstall()` on the returned handle restores
     every module's `forward` to its pre-install state.
+
+    `strict`: when True, the wrapped forward raises `FusedFallbackError`
+    (from `flashjolt.errors`) the instant a prompt's preflight latch
+    decision is False instead of silently falling back to dense
+    reconstruction for that prompt (`CompressedCacheConfig.fused ==
+    "require"` wires this through).
     """
     # Idempotency guard: if this model already carries a FlashJoLT
     # installation (e.g. a per-`__init__` auto-install by a previous
@@ -454,6 +497,7 @@ def install(model, cache: CompressedKVCache) -> FlashJoltInstallation:
         signature_ok=signature_ok,
         signature_reason=signature_reason,
         num_layers=len(attn_modules),
+        strict=strict,
     )
 
     for i, attn in enumerate(attn_modules):

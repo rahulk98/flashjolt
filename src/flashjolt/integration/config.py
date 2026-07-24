@@ -41,19 +41,34 @@ class CompressedCacheConfig:
     dtype_bytes: int = 2
     residual_seed: int = 0
 
-    # Runtime decode path. Default OFF: every existing consumer keeps the dense
-    # Tucker+JL reconstruction decode path byte-for-byte. When True (and the
-    # cache is built with a model + attach=True), `CompressedKVCache.__init__`
-    # auto-installs the instance-scoped FlashJoLT fused-decode-attention adapter
-    # (`integration/flashjolt_attention.py`), which bypasses dense
-    # reconstruction so `_recon_cache_{k,v,layer}` stay empty (the live-memory
-    # footprint fix). The adapter latches fused-vs-dense once per prompt at
-    # preflight and falls back to the unchanged dense path when its preflight
-    # preconditions (CUDA + Triton, output_attentions=False, trivial-causal
-    # mask, even head_dim, factors resident on CUDA) are not met. A batch>1 or
-    # query-length>1 step on an already-latched fused prompt raises rather than
-    # falling back (the reference decode path is strictly bsz=1, q_len=1).
-    use_fused_decode: bool = False
+    # Runtime decode path knob. One of "off" / "auto" / "require".
+    #
+    #   "off"     Default. Every existing consumer keeps the dense Tucker+JL
+    #             reconstruction decode path byte-for-byte; the fused adapter
+    #             is never installed.
+    #   "auto"    (and the cache is built with a model + attach=True):
+    #             `CompressedKVCache.__init__` auto-installs the
+    #             instance-scoped FlashJoLT fused-decode-attention adapter
+    #             (`integration/flashjolt_attention.py`), which bypasses dense
+    #             reconstruction so `_recon_cache_{k,v,layer}` stay empty (the
+    #             live-memory footprint fix). The adapter latches
+    #             fused-vs-dense once per prompt at preflight and falls back
+    #             to the unchanged dense path when its preflight
+    #             preconditions (CUDA + Triton, output_attentions=False,
+    #             trivial-causal mask, even head_dim, factors resident on
+    #             CUDA) are not met. A batch>1 or query-length>1 step on an
+    #             already-latched fused prompt raises rather than falling
+    #             back (the reference decode path is strictly bsz=1, q_len=1).
+    #   "require" Same adapter install as "auto", but the adapter is told to
+    #             raise `flashjolt.errors.FusedFallbackError` the moment a
+    #             prompt's preflight decision is anything other than latched
+    #             (`integration/flashjolt_attention.py`'s `strict` install
+    #             flag) -- a silent fallback to dense is a hard failure
+    #             instead of a quiet, unenforced behavior change.
+    #
+    # `use_fused_decode` (bool) is a derived, read-only property below for
+    # existing call sites that only need "is the adapter installed at all".
+    fused: str = "off"
 
     def __post_init__(self) -> None:
         budgets = [self.target_compression_ratio, self.memory_budget_bytes]
@@ -105,10 +120,17 @@ class CompressedCacheConfig:
             )
         if self.dtype_bytes not in (1, 2, 4):
             raise ValueError(f"dtype_bytes must be 1/2/4; got {self.dtype_bytes}")
-        if not isinstance(self.use_fused_decode, bool):
+        if self.fused not in ("off", "auto", "require"):
             raise ValueError(
-                f"use_fused_decode must be a bool; got {self.use_fused_decode!r}"
+                f"fused must be one of ('off', 'auto', 'require'); got {self.fused!r}"
             )
+
+    @property
+    def use_fused_decode(self) -> bool:
+        """Derived read-only convenience for existing call sites that only
+        need "is the fused adapter installed at all" (True for both "auto"
+        and "require"). The `fused` field is the source of truth."""
+        return self.fused != "off"
 
     def budget_mode(self) -> str:
         return "ratio" if self.target_compression_ratio is not None else "bytes"

@@ -19,15 +19,35 @@ implements it):
     V_res[h,t,:] = (unpack(codes_V[h,t,:]) * scale_V[h,t]) @ R_V
     V[h,t,:]     = V_low[h,t,:] + V_res[h,t,:]
 
-Dtype policy: fp32 accumulation everywhere in this contract and in
-`reference.py`. Every floating tensor in every dataclass below MUST be
-float32. This matches what the production code already does internally
-(`tucker2_partial.py.fit`, `_quant.py`, `jl_rotated.py` all upcast to fp32
-before any arithmetic and only downcast at the very last step of
-`Tucker4DApproximation.reconstruct()` / `JLRotatedResidual.decode()`); the
-reference simply never takes that last downcast step, so it can serve as a
-tight-tolerance oracle. `bf16`/`fp16` storage is a Step 2+ (packing) concern,
-not a Step 1 (contract) concern.
+Dtype policy: fp32 ACCUMULATION everywhere in this contract and in
+`reference.py`/`kernel.py` -- but STORAGE now diverges by tensor group
+(bf16 Tucker-factor storage batch, 2026-07; this is a DELIBERATE divergence
+from the thesis repo, `master-thesis-private/codebase/kv_compress`, which
+still prices and stores Tucker factors at the dtype_bytes convention without
+ever materializing bf16 -- see `notes.md`/`tasks/status.md` in this repo's
+history for the ctx8192 ratio-2 17.2 MiB priced vs. 22.4 MiB resident gap
+that motivated it):
+
+  - `TuckerGroupFactors.core` / `.token_factor` / `.feature_factor`: bf16
+    storage (`Tucker4DApproximation.cast_storage_bf16_()` is the storage
+    choke point, called once per group right after `fit()` returns in
+    `CompressedKVCache._compress_prefill`). This is what makes
+    `footprint_bytes(dtype_bytes=2)` -- the production default -- a
+    PHYSICALLY REAL price instead of a modeling fiction.
+  - `ResidualPayload.scale` / `.rotation` and everything in `AttentionInputs`
+    (query, cos/sin, masks, dense decode tail): UNCHANGED, still fp32. Only
+    the Tucker factors moved; quantized residuals, per-token scales, and
+    cos/sin handling are untouched by this batch.
+
+Every consumer upcasts to fp32 at its own compute entry point before any
+arithmetic: `Tucker4DApproximation.reconstruct()` (the dense-path oracle
+route), `reference.py`'s `reconstruct_dense`/`_reconstruct_block` (the CPU
+oracle), and `kernel.py`'s Triton kernels (every `tl.load` of a Tucker-factor
+pointer is immediately followed by `.to(tl.float32)`, so a bf16-dtyped input
+tensor is upcast on load with no kernel-body change needed -- Triton infers
+the pointer's element type from the tensor object passed at launch).
+Accumulation and every `tl.dot` stay fp32 with `input_precision="ieee"`
+throughout; only the resting/persisted storage is bf16.
 
 Contiguity / stride decision (read this before writing kernel code against
 this contract). The production ``Tucker2Partial(Mode2LowRank).fit`` produces
@@ -84,6 +104,13 @@ def _check_fp32(name: str, t: torch.Tensor) -> None:
     )
 
 
+def _check_bf16(name: str, t: torch.Tensor) -> None:
+    _check(
+        t.dtype == torch.bfloat16,
+        f"{name}: expected dtype=torch.bfloat16, got {t.dtype}",
+    )
+
+
 # --------------------------------------------------------------------- item 1
 
 
@@ -135,11 +162,14 @@ class TuckerGroupFactors:
         token_factor:   (T, token_rank)          -- U_T in the spec
         feature_factor: (head_dim, feature_rank) -- U_D in the spec
 
-    All three tensors are fp32 and CONTIGUOUS (see module docstring for why
-    contiguity is required here rather than supported generically). Use
-    `canonicalize_tucker_factors()` to build an instance from raw
-    `Tucker4DApproximation.core` / `.factors[2]` / `.factors[3]` output,
-    which may be non-contiguous.
+    All three tensors are bf16 (STORAGE dtype; see module docstring's Dtype
+    policy section -- this is a deliberate divergence from the thesis repo)
+    and CONTIGUOUS (see module docstring for why contiguity is required here
+    rather than supported generically). Use `canonicalize_tucker_factors()`
+    to build an instance from raw `Tucker4DApproximation.core` /
+    `.factors[2]` / `.factors[3]` output, which may be non-contiguous.
+    Every consumer (`reference.py`, `kernel.py`) upcasts to fp32 at its own
+    compute entry point -- this class only carries the bf16 storage.
     """
 
     core: torch.Tensor
@@ -174,9 +204,9 @@ class TuckerGroupFactors:
         _check(self.core.dim() == 4, f"TuckerGroupFactors.core: expected 4D, got {self.core.dim()}D")
         _check(self.token_factor.dim() == 2, "TuckerGroupFactors.token_factor: expected 2D")
         _check(self.feature_factor.dim() == 2, "TuckerGroupFactors.feature_factor: expected 2D")
-        _check_fp32("TuckerGroupFactors.core", self.core)
-        _check_fp32("TuckerGroupFactors.token_factor", self.token_factor)
-        _check_fp32("TuckerGroupFactors.feature_factor", self.feature_factor)
+        _check_bf16("TuckerGroupFactors.core", self.core)
+        _check_bf16("TuckerGroupFactors.token_factor", self.token_factor)
+        _check_bf16("TuckerGroupFactors.feature_factor", self.feature_factor)
         _check(self.core.is_contiguous(), "TuckerGroupFactors.core must be contiguous")
         _check(self.token_factor.is_contiguous(), "TuckerGroupFactors.token_factor must be contiguous")
         _check(self.feature_factor.is_contiguous(), "TuckerGroupFactors.feature_factor must be contiguous")
@@ -202,11 +232,21 @@ def canonicalize_tucker_factors(
     which may be non-contiguous column-slice views (see module docstring).
     `.contiguous()` is a value-preserving copy-if-needed; it never changes
     numerics, only storage layout.
+
+    Casts to bf16 (the contract's storage dtype -- see module docstring's
+    Dtype policy section), NOT fp32: production's `Tucker4DApproximation`
+    already stores `core`/`factors[2]`/`factors[3]` in bf16
+    (`cast_storage_bf16_()`, called once per group in `_compress_prefill`),
+    so `.to(torch.bfloat16)` is a no-op for that path; the explicit cast here
+    is a defensive normalization for any caller that hands in fp32 (e.g. a
+    test building factors directly), so the returned instance always
+    satisfies `validate()`'s bf16 check regardless of the caller's input
+    dtype.
     """
     out = TuckerGroupFactors(
-        core=core.to(torch.float32).contiguous(),
-        token_factor=token_factor.to(torch.float32).contiguous(),
-        feature_factor=feature_factor.to(torch.float32).contiguous(),
+        core=core.to(torch.bfloat16).contiguous(),
+        token_factor=token_factor.to(torch.bfloat16).contiguous(),
+        feature_factor=feature_factor.to(torch.bfloat16).contiguous(),
     )
     out.validate()
     return out
@@ -225,21 +265,35 @@ def adopt_canonical_tucker_factors(approx) -> TuckerGroupFactors:
     contiguous tensor but leaves the view alive in the fit state, so BOTH the
     pinned parent AND the contiguous copy stay resident (measured 16.0 MiB of
     parents + 10.7 MiB of copies at ctx8192/target-ratio-2 on Mistral-7B,
-    against a 1.6 MiB actual payload). Writing the canonical tensors back
+    against a 1.6 MiB actual payload -- all fp32-era figures, predating the
+    bf16 storage cast below). Writing the canonical tensors back
     releases the parent -- the fit-state view was its only remaining holder
     -- and makes every downstream holder (the fit state itself,
     `experiments/flashjolt/arms.py::ArmSetup.extra`, production's
     `_RuntimeState.factor_cache` in `flashjolt/integration/
     flashjolt_attention.py`) share ONE storage.
 
+    Bf16 storage (2026-07): by the time this runs, `approx.core`/
+    `.factors[2]`/`.factors[3]` are already bf16
+    (`Tucker4DApproximation.cast_storage_bf16_()` ran earlier in
+    `_compress_prefill`, right after `fit()`), so `canonicalize_tucker_factors`'s
+    `.to(torch.bfloat16)` below is a no-op dtype-wise -- this function's job
+    is unchanged: collapse to one contiguous, exactly-sized copy. The
+    fp32->bf16 cast itself already breaks any view into the fp32 SVD parent
+    buffer (a dtype conversion cannot alias the original storage), so the
+    parent-pinning failure mode above is moot for the bf16 factors; the
+    `_exactly_sized` pass below still guards against a merely-strided (not
+    necessarily oversized) copy that `.to(bfloat16)` might produce for a
+    non-contiguous input, exactly as it did for fp32.
+
     Numerics: unchanged by construction. `.contiguous()` is a
     value-preserving relayout, and the write-back only swaps which tensor
-    OBJECT holds those identical fp32 values; the kernel consumed the
+    OBJECT holds those identical bf16 values; the kernel consumed the
     contiguous copy before this helper existed and consumes the same
     contiguous values after it.
 
     Idempotent: on a second call the stored factors are already contiguous
-    fp32, so `.to()`/`.contiguous()` return `self` and no new storage is
+    bf16, so `.to()`/`.contiguous()` return `self` and no new storage is
     allocated -- unlike the pre-fix per-call `canonicalize_tucker_factors`,
     which allocated a FRESH copy per call (one per layer of a multi-layer
     group in production's preflight loop).

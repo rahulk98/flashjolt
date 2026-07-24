@@ -129,7 +129,9 @@ class CompressedKVCache(_HFCache):
         if model is not None and attach and config.use_fused_decode:
             from .flashjolt_attention import install as _fj_install
             try:
-                self._flashjolt_installation = _fj_install(model, self)
+                self._flashjolt_installation = _fj_install(
+                    model, self, strict=(config.fused == "require")
+                )
             except Exception:
                 # The capture hooks + module-level RoPE patch are already
                 # attached; if the fused install fails, __init__ propagates and
@@ -342,6 +344,28 @@ class CompressedKVCache(_HFCache):
     def __exit__(self, *exc):
         self.detach()
 
+    @property
+    def fused_latched(self) -> bool | None:
+        """The FlashJoLT fused-decode-attention adapter's per-prompt latch
+        decision (`_RuntimeState.latched_fused`), or `None` if no fused
+        adapter is installed on this cache (`config.fused == "off"`, or the
+        cache was built without a model/attach). `True`/`False` once a
+        prompt has run its preflight; `None` before any prompt has (the
+        installation exists but nothing has latched yet)."""
+        if self._flashjolt_installation is None:
+            return None
+        return self._flashjolt_installation.state.latched_fused
+
+    @property
+    def fused_latch_reason(self) -> str:
+        """The FlashJoLT fused-decode-attention adapter's latch reason
+        (`_RuntimeState.latch_reason`) -- empty string when latched fused,
+        the preflight refusal reason when latched dense, or when no fused
+        adapter is installed on this cache."""
+        if self._flashjolt_installation is None:
+            return ""
+        return self._flashjolt_installation.state.latch_reason
+
     def has_persistent_dense_recon(self) -> bool:
         """True iff any persistent dense K/V reconstruction cache is
         currently populated (`_recon_cache_k` / `_recon_cache_v` /
@@ -520,6 +544,16 @@ class CompressedKVCache(_HFCache):
 
             approx_k = decomp.fit(X_k, r_k)
             approx_v = decomp.fit(X_v, r_v)
+            # Storage choke point (bf16 Tucker-factor storage, 2026-07):
+            # cast core + the fitted mode-2/3 factors to bf16 right after fit
+            # returns, BEFORE footprint_bytes()/reconstruct() run below, so
+            # (a) the priced compression ratio matches what is actually
+            # resident and (b) the residual computed a few lines down is
+            # against the REAL bf16-rounded approximation, not an illusory
+            # fp32 one. See Tucker4DApproximation.cast_storage_bf16_'s
+            # docstring for the full rationale.
+            approx_k.cast_storage_bf16_()
+            approx_v.cast_storage_bf16_()
             self._approx_k.append(approx_k)
             self._approx_v.append(approx_v)
             compressed_bytes += approx_k.footprint_bytes(cfg.dtype_bytes)

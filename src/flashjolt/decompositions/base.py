@@ -80,6 +80,36 @@ class Decomposition(ABC):
 
 @dataclass
 class Tucker4DApproximation(Approximation):
+    """Fitted 4D Tucker approximation from `Tucker2Partial`/
+    `Tucker2PartialMode2LowRank.fit`: modes 0 (layer-group) and 1 (head) are
+    always identity (`factors[0]`/`factors[1]`, full-rank `torch.eye`), modes
+    2 (token) and 3 (feature/head-dim) are the actually-fitted low-rank
+    factors (`factors[2]`/`factors[3]`). This 2-identity/2-fitted split is a
+    hardcoded convention of both decompositions (`Tucker2Partial._ACTIVE =
+    (2, 3)`), not something this class re-derives.
+
+    Storage dtype (bf16 batch, 2026-07): `core`/`factors[2]`/`factors[3]` are
+    stored in bf16 after `cast_storage_bf16_()` runs (the storage choke point
+    is `CompressedKVCache._compress_prefill`, immediately after `fit()`
+    returns) -- this is what makes `footprint_bytes(dtype_bytes=2)` (the
+    default, matching bf16) a PHYSICALLY REAL price instead of a modeling
+    fiction; before this change the byte model priced fp32-resident factors
+    at the bf16 convention (see `mem_tucker4d_compressed`'s docstring
+    history / `notes.md` 2026-07-2x for the ctx8192 ratio-2 17.2 MiB priced
+    vs. 22.4 MiB resident gap this closes). `factors[0]`/`factors[1]` (the
+    identity factors) are left in fp32 and NOT cast: `mem_tucker4d_compressed`
+    already counts them at negligible size (`dims[0]**2 + dims[1]**2`
+    elements -- group-size-squared plus head-count-squared, orders of
+    magnitude below the token-mode/feature-mode factors and the core), so
+    casting them buys no measurable byte savings and would only add a
+    special-cased eye-matrix bf16 round-trip for no benefit.
+
+    Compute stays fp32 throughout: `reconstruct()` upcasts every stored
+    tensor to fp32 before the Tucker multilinear product and returns fp32
+    (`.to(orig_dtype)` for the caller-facing cast only), matching the
+    frozen fp32-accumulation contract in `kernels/layout.py`.
+    """
+
     core: torch.Tensor
     factors: list[torch.Tensor]
     ranks: tuple[int, ...]
@@ -91,8 +121,36 @@ class Tucker4DApproximation(Approximation):
     _quant_bits: int | None = None
     _quant_bytes: int | None = None
 
+    def cast_storage_bf16_(self) -> None:
+        """In-place storage-dtype cast: `core` and the fitted (non-identity)
+        `factors[2]`/`factors[3]` -> `torch.bfloat16`. `factors[0]`/
+        `factors[1]` (modes 0/1, always identity per `Tucker2Partial`/
+        `Tucker2PartialMode2LowRank.fit`) are left untouched -- see the class
+        docstring for why. Called ONCE, right after `fit()` returns, at the
+        one storage choke point (`CompressedKVCache._compress_prefill`)
+        before `reconstruct()` is used to form the JL residual, so the
+        residual is computed against the ACTUAL bf16-rounded approximation
+        that will be resident at decode time, not an illusory fp32 one (a
+        residual computed against fp32 factors would leave a systematic bias
+        once decode-time reconstruction uses the bf16-rounded factors
+        instead). Idempotent: casting an already-bf16 tensor via `.to()` is a
+        no-op that returns the same tensor object.
+        """
+        self.core = self.core.to(torch.bfloat16)
+        self.factors[2] = self.factors[2].to(torch.bfloat16)
+        self.factors[3] = self.factors[3].to(torch.bfloat16)
+
     def reconstruct(self) -> torch.Tensor:
-        X_hat = tl.tucker_to_tensor((self.core, self.factors))
+        # Upcast every stored tensor to fp32 before the multilinear product:
+        # `core`/`factors[2]`/`factors[3]` may be bf16 storage (see
+        # `cast_storage_bf16_`), and tensorly/torch do not silently
+        # type-promote across float dtypes in tensordot/matmul, so mixing a
+        # bf16 core with fp32 identity factors would raise (or, pre-fix,
+        # silently compute in bf16) without this. `.to(torch.float32)` is a
+        # no-op copy for the already-fp32 identity factors.
+        core32 = self.core.to(torch.float32)
+        factors32 = [f.to(torch.float32) for f in self.factors]
+        X_hat = tl.tucker_to_tensor((core32, factors32))
         return X_hat.to(self.orig_dtype)
 
     def payload_tensors(self) -> list[torch.Tensor]:
