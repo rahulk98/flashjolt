@@ -6,8 +6,6 @@ from dataclasses import dataclass
 import tensorly as tl
 import torch
 
-from ..allocation.memory import mem_tucker4d_compressed
-
 tl.set_backend("pytorch")
 
 
@@ -159,4 +157,8 @@ class Tucker4DApproximation(Approximation):
     def footprint_bytes(self, dtype_bytes: int = 2) -> int:
         if self._quant_bits is not None:
             return int(self._quant_bytes)
+        # Local import: breaks a circular import (allocation.base imports
+        # decompositions.base at module scope).
+        from ..allocation.memory import mem_tucker4d_compressed
+
         return mem_tucker4d_compressed(self.ranks, self.shape, dtype_bytes)
