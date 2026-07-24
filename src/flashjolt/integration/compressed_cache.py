@@ -44,6 +44,7 @@ from ..kernels.layout import (
     adopt_canonical_tucker_factors,
     canonicalize_residual_payload,
 )
+from ..errors import FusedFallbackError
 from ..grouping import parse_grouping_id
 from ..residuals.jl_rotated import JLRotatedResidual
 from .config import CompressedCacheConfig
@@ -112,6 +113,26 @@ class CompressedKVCache(_HFCache):
             super().__init__()
         self.config = config
         self.model = model
+
+        # `fused="require"` asserts every decode step MUST run through the
+        # fused kernel (see `errors.FusedFallbackError`'s module docstring).
+        # The fused adapter is only ever installed a few lines below when
+        # `model is not None and attach and config.use_fused_decode` -- since
+        # `fused="require"` implies `use_fused_decode` (CompressedCacheConfig.
+        # use_fused_decode is False only for `fused="off"`), the adapter WILL
+        # NOT be installed here whenever `model is None` or `attach` is
+        # False. Left unchecked, that combination would silently degrade to
+        # the dense reconstruction decode path for the entire cache lifetime
+        # -- the exact "require means require" violation this class's other
+        # `strict=True` install path guards against, just triggered before
+        # that code ever runs instead of during a per-prompt preflight. Fail
+        # loudly here, at construction time, instead.
+        if config.fused == "require" and not (model is not None and attach):
+            raise FusedFallbackError(
+                "fused='require' needs a model with attach=True so the fused "
+                "adapter can be installed; got "
+                f"model={'None' if model is None else 'given'}/attach={attach}"
+            )
 
         # Hooks. Tests feed (k, v) manually with a pre-built capture stand-in,
         # so `attach=False` lets the cache run without a model.

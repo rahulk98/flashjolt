@@ -85,6 +85,7 @@ from dataclasses import dataclass
 
 import torch
 
+from . import launch_config
 from . import reference as _reference
 from .layout import (
     AttentionInputs,
@@ -1075,6 +1076,18 @@ if TRITON_AVAILABLE:
 # `_BLOCK_T`=64: the fused decode kernel keeps several more BLOCK_T x
 # BLOCK_D tiles live at once per iteration (K, V, scores, ...), so a
 # smaller BLOCK_T leaves more shared-memory headroom at large head_dim.
+#
+# This is also rung 0's `block_t` in `launch_config.py`'s ladder (see that
+# module's `_PRODUCTION_BLOCK_T`) -- the actual per-call BLOCK_T used by
+# `_fused_decode_split_partials` now comes from `select_launch_config`, not
+# from this constant directly, and only equals it when rung 0 is selected.
+# The CUDA-gated geometry tests in tests/test_flashjolt_reference.py that
+# read `kernel._BLOCK_T_DECODE` (e.g. the multi-block-split and tail-span
+# tests) all use small/toy ranks, which stay on rung 0 (see
+# test_flashjolt_launch_config.py's small-shape regression test) -- they
+# implicitly assume rung-0 selection for their shapes; a test using
+# production-scale ranks would need to read the actually-selected config
+# instead of this constant.
 _BLOCK_T_DECODE = 32
 # Chunk size for the residual rotation matmul's contraction axis (see
 # `_fused_decode_kernel`'s docstring) -- bounds that matmul's shared-memory
@@ -1301,15 +1314,48 @@ def _fused_decode_split_partials(
         tail_k_c = torch.empty(1, dtype=torch.float32, device=device)
         tail_v_c = torch.empty(1, dtype=torch.float32, device=device)
 
-    BLOCK_RK = _rank_block(tucker_k.token_rank)
-    BLOCK_FK = _rank_block(tucker_k.feature_rank)
+    # Shared-memory-aware launch configuration (see launch_config.py's
+    # module docstring for the full design): estimate this launch's dynamic
+    # shared-memory requirement BEFORE calling into Triton, query the
+    # device's real limit, and step down through a fixed, documented ladder
+    # of smaller (num_stages, rank-block cap, BLOCK_DI, BLOCK_T) rungs until
+    # one fits -- deterministic, same shape always picks the same rung. Only
+    # tile/stage SIZING varies across rungs; the kernel's math is unchanged
+    # (see that module's num_stages/associativity note). If no rung fits,
+    # `select_launch_config` raises rather than silently falling back to a
+    # different attention path (that decision belongs to
+    # `integration/flashjolt_attention.py`'s preflight gate, per the
+    # project's no-silent-fallback policy). Fixes the ported OutOfResources
+    # launch failure at R3 (tucker2_partial_lowrank, q_cap=512) +
+    # ctx_len=32768: BLOCK_RV_FULL (derived below from the fit's own
+    # token_rank_v, NOT capped by _BLOCK_RANK -- see LaunchConfig.
+    # block_rv_full's docstring) grows with q_cap and crossed the A100's
+    # per-SM shared-memory ceiling only at that combination.
+    _shape = launch_config.KernelShapeParams(
+        token_rank_k=tucker_k.token_rank,
+        feature_rank_k=tucker_k.feature_rank,
+        token_rank_v=tucker_v.token_rank,
+        head_dim=head_dim,
+        n_rep=n_rep,
+    )
+    _limit_bytes = launch_config.query_device_shared_mem_limit(device)
+    _selected = launch_config.select_launch_config(_shape, _limit_bytes)
+    _cfg = _selected.config
+    logger.info(
+        "fused_decode_attention_triton: launch-config rung %d selected "
+        "(num_stages=%d, rank_cap=%d, block_di=%d, block_t=%d), estimated "
+        "%d bytes <= device limit %d bytes",
+        _selected.rung_index, _cfg.num_stages, _cfg.rank_cap, _cfg.block_di,
+        _cfg.block_t, _selected.estimated_bytes, _selected.limit_bytes,
+    )
+
+    BLOCK_RK = _cfg.block_rk
+    BLOCK_FK = _cfg.block_fk
     BLOCK_FV = _rank_block(tucker_v.feature_rank)
-    BLOCK_D = max(16, triton.next_power_of_2(head_dim))
-    BLOCK_H = max(16, triton.next_power_of_2(n_rep))
-    # Never chunk wider than BLOCK_D itself (head_dim < _BLOCK_DI case, e.g.
-    # the below-16-lane-floor scenario) -- min of two powers of 2 stays a
-    # power of 2, so this is still a valid tl.arange/tl.dot block size.
-    BLOCK_DI = min(_BLOCK_DI, BLOCK_D)
+    BLOCK_D = _cfg.block_d
+    BLOCK_H = _cfg.block_h
+    BLOCK_DI = _cfg.block_di_eff
+    BLOCK_T_DECODE = _cfg.block_t
 
     # Flash-decoding split along the key/token axis (see the Step 5 section
     # comment): the prefill's and tail's token blocks form one virtual block
@@ -1318,8 +1364,8 @@ def _fused_decode_split_partials(
     # T-INDEPENDENT) sizes the partial-state scratch so peak decode memory
     # never varies with prefill length; the LAUNCHED split count is capped
     # at the total block count so tiny T never launches empty-heavy grids.
-    n_blocks_prefill = triton.cdiv(T, _BLOCK_T_DECODE)
-    n_blocks_total = n_blocks_prefill + triton.cdiv(T_tail, _BLOCK_T_DECODE)
+    n_blocks_prefill = triton.cdiv(T, BLOCK_T_DECODE)
+    n_blocks_total = n_blocks_prefill + triton.cdiv(T_tail, BLOCK_T_DECODE)
     n_splits_alloc = max(1, triton.cdiv(_SPLIT_WAVES * _num_sms(device), n_kv))
     n_splits = max(1, min(n_splits_alloc, n_blocks_total))
     blocks_per_split = triton.cdiv(n_blocks_total, n_splits)
@@ -1332,7 +1378,7 @@ def _fused_decode_split_partials(
     # row width) is, like the others, sized by the T-INDEPENDENT
     # `n_splits_alloc` and the fit's token_rank_v -- peak decode memory
     # still never varies with prefill length.
-    BLOCK_RV_FULL = max(16, triton.next_power_of_2(tucker_v.token_rank))
+    BLOCK_RV_FULL = _cfg.block_rv_full
     m_partial = torch.empty(n_kv * n_splits_alloc * n_rep, dtype=torch.float32, device=device)
     l_partial = torch.empty(n_kv * n_splits_alloc * n_rep, dtype=torch.float32, device=device)
     acc_partial = torch.empty(
@@ -1360,10 +1406,11 @@ def _fused_decode_split_partials(
         bits_k=bits_k, vpb_k=vpb_k, HAS_RESIDUAL_K=has_residual_k,
         bits_v=bits_v, vpb_v=vpb_v, HAS_RESIDUAL_V=has_residual_v,
         CAUSAL=causal,
-        BLOCK_T=_BLOCK_T_DECODE, BLOCK_H=BLOCK_H,
+        BLOCK_T=BLOCK_T_DECODE, BLOCK_H=BLOCK_H,
         BLOCK_RK=BLOCK_RK, BLOCK_FK=BLOCK_FK,
         BLOCK_RV_FULL=BLOCK_RV_FULL,
         BLOCK_D=BLOCK_D, BLOCK_DI=BLOCK_DI,
+        num_stages=_cfg.num_stages,
     )
     return _FusedDecodePartials(
         m_partial=m_partial, l_partial=l_partial, acc_partial=acc_partial,

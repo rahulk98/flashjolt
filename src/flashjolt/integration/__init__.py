@@ -6,9 +6,14 @@ passing a `CompressedKVCache` as `past_key_values=`. The cache subclasses
 
 Memory semantics (v1):
   - Persistent KV cache between forwards drops at the configured ratio.
-  - Peak transient memory during a forward matches baseline because
+  - Peak transient memory during a forward matches baseline when the dense
+    reconstruction decode path runs (`fused="off"`, the default), because
     reconstruction materialises the full K/V tensor.
-  - Peak savings would require fused dequant-and-attend kernels — out of scope.
+  - Peak savings at decode come from the fused dequant-and-attend kernel
+    (`fused="auto"`/`"require"`, `flashjolt/integration/flashjolt_attention.py`
+    + `flashjolt/kernels/kernel.py`): it reads attention directly off the
+    compressed Tucker+JL factors without ever materialising a dense K/V
+    reconstruction. That is this library's point, not out of scope.
 
 Example:
     >>> from transformers import AutoModelForCausalLM, AutoTokenizer

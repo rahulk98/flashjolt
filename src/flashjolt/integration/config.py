@@ -38,6 +38,24 @@ class CompressedCacheConfig:
     alignment_source: str = "k_only"
 
     # Numeric.
+    #
+    # `dtype_bytes` is the byte-per-element convention `Approximation.
+    # footprint_bytes(dtype_bytes)` prices EVERY Tucker mode at, core
+    # included. The actual bf16 storage cast (`Tucker4DApproximation.
+    # cast_storage_bf16_`, applied unconditionally in `_compress_prefill`
+    # right after `fit()` returns) casts core/factors[2]/factors[3] to
+    # bfloat16 regardless of what `dtype_bytes` is set to here -- the two
+    # are independent knobs. At the default `dtype_bytes=2` they agree (bf16
+    # is 2 bytes/element) for those three tensors, so the priced ratio
+    # matches physical storage there; at any other `dtype_bytes` value (1 or
+    # 4; see the validator below), `footprint_bytes()` prices those tensors
+    # at a byte width they are NOT physically stored at, and priced bytes
+    # diverge from actual resident bytes for the whole approximation, not
+    # just the identity-factor gap `decompositions.base.Tucker4DApproximation`
+    # documents (which is specific to dtype_bytes=2). Passing dtype_bytes !=
+    # 2 with the current unconditional-bf16-cast code path is therefore a
+    # deliberately unfaithful byte accounting, not a supported alternate
+    # storage format.
     dtype_bytes: int = 2
     residual_seed: int = 0
 

@@ -102,6 +102,22 @@ class Tucker4DApproximation(Approximation):
     casting them buys no measurable byte savings and would only add a
     special-cased eye-matrix bf16 round-trip for no benefit.
 
+    Priced-vs-physical accounting (exact, not just "negligible"): at
+    `dtype_bytes=2`, `footprint_bytes(2)` (core + `factors[2]`/`factors[3]`)
+    equals the ACTUAL bytes resident for those three tensors -- both are
+    bf16, 2 bytes/element, so pricing and physical storage agree exactly for
+    them. `factors[0]`/`factors[1]` are the one place priced and physical
+    diverge: `footprint_bytes` prices them at `dtype_bytes` bytes/element
+    (2, same as everything else) via the same `dims[m] * ranks[m]` sum, but
+    they are physically fp32 (4 bytes/element), never cast. Since modes 0/1
+    are identity (`ranks[0] == dims[0] == L_g`, the group size; `ranks[1] ==
+    dims[1] == n_kv`, the group's head count), the resulting gap is exactly
+    `(L_g**2 + n_kv**2) * (4 - 2) == (L_g**2 + n_kv**2) * 2` bytes per
+    `Tucker4DApproximation` (i.e. per group, per K or V side) -- a small,
+    closed-form constant, not a fuzzy "negligible" hand-wave. See
+    `tests/test_bf16_storage_contract.py` for a real-fixture regression test
+    of this exact identity.
+
     Compute stays fp32 throughout: `reconstruct()` upcasts every stored
     tensor to fp32 before the Tucker multilinear product and returns fp32
     (`.to(orig_dtype)` for the caller-facing cast only), matching the

@@ -109,12 +109,19 @@ def test_make_cache_forwards_fused_and_decomposition_and_q_cap():
 def test_make_cache_explicit_config_wins_over_keyword_args():
     """When `config=` is given, `make_cache` passes it through verbatim --
     the `ratio`/`fused`/`decomposition`/`q_cap` keywords are ignored (see
-    `make_cache`'s docstring)."""
-    explicit = flashjolt.JoltConfig(target_compression_ratio=7.0, fused="require")
+    `make_cache`'s docstring). Uses `fused="auto"`, not "require": this test
+    passes `model=None`, and `CompressedKVCache.__init__` now raises
+    `FusedFallbackError` at construction time for `fused="require"` combined
+    with no model to install the fused adapter on (see
+    `test_fused_gate.py`'s require-without-adapter tests) -- an orthogonal
+    concern to what this test checks, so it is avoided here rather than
+    worked around.
+    """
+    explicit = flashjolt.JoltConfig(target_compression_ratio=7.0, fused="auto")
     cache = flashjolt.make_cache(None, ratio=1.0, fused="off", config=explicit)
     assert cache.config is explicit
     assert cache.config.target_compression_ratio == 7.0
-    assert cache.config.fused == "require"
+    assert cache.config.fused == "auto"
 
 
 def test_make_cache_invalid_fused_raises_before_any_model_use():

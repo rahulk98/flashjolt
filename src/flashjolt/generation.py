@@ -176,6 +176,16 @@ def generate(
     hard-fail gate (see that module's docstring). For `effective_fused` in
     `("off", "auto")`, no error is raised either way: `attention_path`
     simply reports what happened.
+
+    `effective_fused == "require"` needs at least one DECODE step to latch:
+    the fused-vs-dense decision is made by the adapter's per-prompt
+    preflight, which only runs on the first decode step after prefill (see
+    `integration/flashjolt_attention.py`'s module docstring, state machine
+    step 1). A call with `max_new_tokens=0` (prefill only, no decode step)
+    never reaches that preflight, so `cache.fused_latched` stays `None` and
+    `check_fused_latch` raises `FusedFallbackError` just as it would for any
+    other never-latched prompt -- this is the existing "not achieved"
+    behavior applied to the zero-decode-step case, not special-cased logic.
     """
     import torch
 

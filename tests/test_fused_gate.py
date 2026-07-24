@@ -219,6 +219,56 @@ def test_fused_require_raises_fused_fallback_error_on_cpu_only_environment():
         cache.detach()
 
 
+# --------------------------------- require-without-adapter (construction time)
+# `fused="require"` asserts the fused adapter runs for the whole cache
+# lifetime. The adapter is only ever installed when `model is not None and
+# attach and config.use_fused_decode` (`CompressedKVCache.__init__`) -- so
+# `fused="require"` with `model=None` or `attach=False` would otherwise never
+# install the adapter at all and silently run the entire generation on the
+# dense reconstruction path with no per-prompt preflight ever firing. This
+# must raise `FusedFallbackError` at `__init__` time, before any prefill/
+# decode happens, rather than surfacing only once a `generate()` caller
+# eventually notices no fused path ran.
+
+
+def test_fused_require_with_no_model_raises_at_init():
+    with pytest.raises(FusedFallbackError, match="fused='require'"):
+        CompressedKVCache(CompressedCacheConfig(target_compression_ratio=2.0, fused="require"), model=None, attach=False)
+
+
+def test_fused_require_with_model_but_attach_false_raises_at_init():
+    n_layers, n_kv, n_q, head_dim, hidden_size = 1, 2, 2, 8, 16
+    model, _attn_modules = _fake_model(n_layers, hidden_size, n_q, n_kv, head_dim)
+    with pytest.raises(FusedFallbackError, match="fused='require'"):
+        CompressedKVCache(
+            CompressedCacheConfig(target_compression_ratio=2.0, fused="require"), model=model, attach=False,
+        )
+
+
+def test_fused_require_with_model_and_attach_true_does_not_raise_at_init():
+    """Sanity check: the require-without-adapter guard must not fire for the
+    legitimate `model is not None and attach=True` combination -- the
+    adapter installs (and may itself raise/latch later per the existing
+    strict-install machinery), but construction itself must succeed."""
+    n_layers, n_kv, n_q, head_dim, hidden_size = 1, 2, 2, 8, 16
+    model, _attn_modules = _fake_model(n_layers, hidden_size, n_q, n_kv, head_dim)
+    cfg = CompressedCacheConfig(target_compression_ratio=2.0, fused="require")
+    cache = CompressedKVCache(cfg, model=model, attach=True)
+    try:
+        assert cache.config.fused == "require"
+    finally:
+        cache.detach()
+
+
+def test_fused_auto_and_off_with_no_model_do_not_raise_at_init():
+    """The require-without-adapter guard is specific to `fused="require"` --
+    `"off"`/`"auto"` with no model must keep working exactly as before (both
+    are legitimate model-free construction modes used throughout this test
+    suite, e.g. `test_public_api.py`'s `make_cache` tests)."""
+    CompressedKVCache(CompressedCacheConfig(target_compression_ratio=2.0, fused="off"), model=None, attach=False)
+    CompressedKVCache(CompressedCacheConfig(target_compression_ratio=2.0, fused="auto"), model=None, attach=False)
+
+
 def test_fused_auto_silently_latches_dense_with_nonempty_reason_on_cpu_only_environment():
     """`fused="auto"` on the same CPU-only stub: the adapter's `strict=False`
     install must NOT raise -- it silently falls back to dense reconstruction

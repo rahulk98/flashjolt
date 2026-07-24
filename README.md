@@ -36,9 +36,14 @@ result = flashjolt.generate(
 `result` is a `JoltGeneration` with these fields:
 
 - `text`: the decoded generation
-- `attention_path`: which attention path actually ran (`"fused"` or `"dense"`)
+- `attention_path`: which attention path actually ran (`"fused"` or `"reconstruction"`)
+- `fused_latched`: the cache's raw per-prompt latch decision (`None` if no fused adapter was installed at all, i.e. `fused == "off"`)
+- `fallback_reason`: the adapter's preflight refusal reason when it did not latch fused, else `None`
 - `compression_ratio`: the realized KV-cache compression ratio
-- `bytes`: KV-cache size in bytes after compression
+- `compressed_bytes`: persistent compressed KV-cache size in bytes, or `None`
+- `original_bytes`: uncompressed KV-cache size in bytes, or `None`
+- `bytes_per_token`: `compressed_bytes / prompt_tokens`, or `None`
+- `stats`: the raw `cache.compression_stats()` dict
 
 ## CLI
 
@@ -60,6 +65,8 @@ The fused decode-attention kernel needs all of the following:
 - Batch size 1
 
 Under `fused="auto"`, if any requirement is not met, generation falls back to the dense reconstruction path automatically. Under `fused="require"`, an unmet requirement raises `FusedFallbackError` with the specific reason instead of silently falling back.
+
+`fused="require"` needs at least one decode step to latch: the fused-vs-dense decision is made on the first token generated after prefill, so a call with `max_new_tokens=0` never reaches that decision and raises `FusedFallbackError` (nothing to latch to).
 
 ## Limitations
 
