@@ -88,4 +88,4 @@ Other versions within the ranges in `pyproject.toml` may work but have not been 
 
 ## License
 
-MIT (placeholder, pending final confirmation before publishing). See `LICENSE`.
+Apache-2.0. See `LICENSE`.
