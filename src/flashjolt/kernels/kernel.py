@@ -1214,7 +1214,6 @@ class _FusedDecodePartials:
     feature_rank_v: int
     slot: int
     rv_pad: int    # padded s row width == BLOCK_RV_FULL (power of two >= 16)
-    block_fv: int  # _rank_block chunk for the expansion's feature axis
 
 
 def _fused_decode_split_partials(
@@ -1351,7 +1350,6 @@ def _fused_decode_split_partials(
 
     BLOCK_RK = _cfg.block_rk
     BLOCK_FK = _cfg.block_fk
-    BLOCK_FV = _rank_block(tucker_v.feature_rank)
     BLOCK_D = _cfg.block_d
     BLOCK_H = _cfg.block_h
     BLOCK_DI = _cfg.block_di_eff
@@ -1420,7 +1418,7 @@ def _fused_decode_split_partials(
         block_h=BLOCK_H, block_d=BLOCK_D, device=device,
         core_v=core_v, feature_factor_v=feature_factor_v,
         token_rank_v=tucker_v.token_rank, feature_rank_v=tucker_v.feature_rank,
-        slot=slot, rv_pad=BLOCK_RV_FULL, block_fv=BLOCK_FV,
+        slot=slot, rv_pad=BLOCK_RV_FULL,
     )
 
 
@@ -1433,6 +1431,34 @@ def _fused_decode_reduce(partials: _FusedDecodePartials) -> torch.Tensor:
     out = torch.empty(
         partials.n_q, partials.head_dim, dtype=torch.float32, device=partials.device
     )
+
+    # Select a deterministic shared-memory-safe reduce configuration.
+    _reduce_shape = launch_config.ReduceKernelShapeParams(
+        token_rank_v=partials.token_rank_v,
+        feature_rank_v=partials.feature_rank_v,
+        head_dim=partials.head_dim,
+        n_rep=partials.n_rep,
+    )
+    _limit_bytes = launch_config.query_device_shared_mem_limit(partials.device)
+    _selected = launch_config.select_reduce_launch_config(_reduce_shape, _limit_bytes)
+    _cfg = _selected.config
+    logger.info(
+        "fused_decode_reduce: launch-config rung %d selected (num_stages=%d, "
+        "block_fv=%d), estimated %d bytes <= device limit %d bytes",
+        _selected.rung_index, _cfg.num_stages, _cfg.block_fv,
+        _selected.estimated_bytes, _selected.limit_bytes,
+    )
+
+    if _cfg.block_rv_full != partials.rv_pad:
+        raise RuntimeError(
+            "fused_decode_reduce: launch-config's block_rv_full "
+            f"({_cfg.block_rv_full}, recomputed from partials.token_rank_v) "
+            f"disagrees with partials.rv_pad ({partials.rv_pad}, the actual "
+            "s_partial row width the split kernel allocated) -- this should "
+            "never happen since both derive from the same token_rank_v; a "
+            "silent mismatch would make the reduce estimate model the wrong "
+            "tile."
+        )
     _fused_decode_reduce_kernel[(partials.n_kv,)](
         partials.m_partial, partials.l_partial, partials.acc_partial,
         partials.s_partial,
@@ -1441,7 +1467,8 @@ def _fused_decode_reduce(partials: _FusedDecodePartials) -> torch.Tensor:
         partials.n_splits, partials.n_splits_alloc, partials.n_rep, partials.head_dim,
         partials.token_rank_v, partials.feature_rank_v, partials.n_kv, partials.slot,
         BLOCK_H=partials.block_h, BLOCK_D=partials.block_d,
-        BLOCK_FV=partials.block_fv, BLOCK_RV_FULL=partials.rv_pad,
+        BLOCK_FV=_cfg.block_fv, BLOCK_RV_FULL=partials.rv_pad,
+        num_stages=_cfg.num_stages,
     )
     return out
 

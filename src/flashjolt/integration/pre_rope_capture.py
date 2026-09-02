@@ -3,10 +3,16 @@
 Reuses the patterns from `kv_extraction/hooks.py:KVExtractor` but scoped to
 the lifetime of a `CompressedKVCache`. Two pieces:
 
-  1. forward_hook on each `self_attn.k_proj` to capture pre-RoPE K
-     (shape: (B, n_kv, T, d_h) after reshape) per layer per forward.
+  1. forward_hook on each attention layer to capture pre-RoPE K
+     (shape: (B, n_kv, T, d_h) after reshape) per layer per forward. On
+     QK-norm models (OLMoE-style) the hook sits on the layer's `k_norm`
+     submodule so the captured tensor is the POST-NORM key the model's own
+     cache holds; otherwise it sits on `k_proj` (dense path unchanged).
+     The k_norm hook only supports the OLMoE pattern (k_norm applied to the
+     FULL concatenated K width before reshape) and raises loudly on anything
+     else (e.g. Qwen3-style per-head, post-reshape 4-D k_norm).
   2. monkey-patch on `apply_rotary_pos_emb` in the model's modeling module
-     to capture (cos, sin) per forward — needed to re-apply RoPE to
+     to capture (cos, sin) per forward - needed to re-apply RoPE to
      reconstructed pre-RoPE K at decode time.
 
 Both are installed at `attach()` and removed at `detach()`. Safe to call
@@ -29,11 +35,23 @@ def _get_attention_layers(model) -> list:
     return [layer.self_attn for layer in model.model.layers]
 
 
+def _key_norm_module(attn) -> torch.nn.Module | None:
+    """Return an attention layer's key-norm submodule, if it has one.
+
+    OLMoE-style QK-norm models expose this as `k_norm`, an RMSNorm applied to
+    the FULL k_proj output before reshape/RoPE. Returns None for models
+    without one (e.g. Mistral, LLaMA-2), which keeps the plain `k_proj`
+    capture path untouched.
+    """
+    mod = getattr(attn, "k_norm", None)
+    return mod if isinstance(mod, torch.nn.Module) else None
+
+
 class PreRoPECapture:
     """Captures per-forward pre-RoPE K and cos/sin tensors.
 
     The buffers are overwritten on every forward (including 1-token decode
-    steps) — consumers must `pop_*` what they need before the next forward.
+    steps) - consumers must `pop_*` what they need before the next forward.
     """
 
     def __init__(self, model: "PreTrainedModel"):
@@ -47,6 +65,11 @@ class PreRoPECapture:
         if head_dim is None:
             head_dim = model.config.hidden_size // model.config.num_attention_heads
         self.head_dim = head_dim
+        # Optional OLMoE post-k_norm clamp.
+        self._clip_qkv = getattr(model.config, "clip_qkv", None)
+
+        # Layer 0 represents the shared attention architecture.
+        self.has_key_norm = bool(self.attn_layers) and _key_norm_module(self.attn_layers[0]) is not None
 
         self._k_pre_rope: dict[int, torch.Tensor] = {}
         self._cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -56,6 +79,34 @@ class PreRoPECapture:
     def _make_proj_hook(self, layer_idx: int):
         def hook_fn(_module, _inputs, output: torch.Tensor):
             bsz, seq_len, _ = output.shape
+            t = output.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+            self._k_pre_rope[layer_idx] = t.transpose(1, 2).detach()
+        return hook_fn
+
+    def _make_key_norm_hook(self, layer_idx: int):
+        """Hook for models with a k_norm submodule (see module docstring)."""
+        expected_width = self.num_kv_heads * self.head_dim
+        clip_qkv = self._clip_qkv
+
+        def hook_fn(_module, _inputs, output: torch.Tensor):
+            shape = tuple(output.shape)
+            # Check rank before unpacking for a clear error on per-head norms.
+            width = shape[-1] if len(shape) == 3 else None
+            if width != expected_width:
+                raise RuntimeError(
+                    f"k_norm output width mismatch at layer {layer_idx}: got "
+                    f"shape {shape}, expected (batch, seq, num_kv_heads*"
+                    f"head_dim) = (B, T, {self.num_kv_heads}*{self.head_dim}"
+                    f"={expected_width}). PreRoPECapture's k_norm hook only "
+                    "supports the OLMoE-style pattern (norm applied to the "
+                    "full concatenated K before reshape into heads); a "
+                    "per-head, post-reshape key-norm architecture (4-D k_norm "
+                    "output, e.g. Qwen3) is out of scope and not safe to "
+                    "auto-handle here."
+                )
+            bsz, seq_len = shape[0], shape[1]
+            if clip_qkv is not None:
+                output = output.clamp(min=-clip_qkv, max=clip_qkv)
             t = output.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
             self._k_pre_rope[layer_idx] = t.transpose(1, 2).detach()
         return hook_fn
@@ -82,9 +133,15 @@ class PreRoPECapture:
         if self._hooks or self._rope_patch is not None:
             return  # idempotent
         for i, attn in enumerate(self.attn_layers):
-            self._hooks.append(
-                attn.k_proj.register_forward_hook(self._make_proj_hook(i))
-            )
+            key_norm = _key_norm_module(attn)
+            if key_norm is not None:
+                self._hooks.append(
+                    key_norm.register_forward_hook(self._make_key_norm_hook(i))
+                )
+            else:
+                self._hooks.append(
+                    attn.k_proj.register_forward_hook(self._make_proj_hook(i))
+                )
         self._install_rope_patch()
 
     def detach(self) -> None:

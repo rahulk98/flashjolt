@@ -13,6 +13,7 @@ dependencies = [
     "torch>=2.5",
     "tensorly>=0.9",
     "numpy",
+    "packaging",
 ]
 
 [project.optional-dependencies]

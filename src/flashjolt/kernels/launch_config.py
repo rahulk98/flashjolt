@@ -100,16 +100,11 @@ Nothing here has been run on a GPU for this library:
   (a) Whether the selected fitting rung actually launches (and whether the
       estimator stays conservative, not just exact at the one calibration
       point) against the real A100 once the box frees up.
-  (b) `_fused_decode_reduce_kernel` (`kernel.py` -- the small per-kv-head
-      merge/V-expansion kernel launched after `_fused_decode_kernel`) is NOT
-      gated by this module at all and could itself hit `OutOfResources` at
-      large `token_rank_v`: its `core_blk` load is `(BLOCK_RV_FULL,
-      BLOCK_FV)` -- at `token_rank_v=512` that is a 512x32 fp32 tile (64KB)
-      under whatever pipelining depth Triton picks for that kernel by
-      default. The original bug report's failure aborted at the SPLIT
-      kernel's launch, so the reduce kernel has never actually been observed
-      running at `token_rank_v=512` -- this is an unverified risk, not a
-      confirmed-safe path.
+  (b) `_fused_decode_reduce_kernel` (`kernel.py`) is gated the same way by
+      `select_reduce_launch_config` below (which replaces the old always-32
+      `BLOCK_FV` and Triton-chosen pipeline depth, following the same
+      calibration points and honesty caveats); its real-device behavior at
+      large `token_rank_v` is unverified until a GPU run, exactly as in (a).
   (c) Rung 0 now passes `num_stages=2` explicitly, where the existing
       parity-certified runs used whatever Triton's implicit default was.
       The calibration evidence above (the certified shape landing exactly
@@ -402,6 +397,147 @@ def select_launch_config(
         f"token_rank_v={shape.token_rank_v}, head_dim={shape.head_dim}, n_rep={shape.n_rep}. "
         "This is a hard failure by design: the launch-config selector never silently "
         "falls back to a different attention path -- that decision belongs solely to "
+        "integration/flashjolt_attention.py's preflight gate."
+    )
+
+
+# Reduce-kernel launch configuration.
+
+
+@dataclass(frozen=True)
+class ReduceKernelShapeParams:
+    """Fixed problem shape for one `_fused_decode_reduce_kernel` launch --
+    the values the reduce ladder is NOT allowed to change (changing any would
+    change which values are computed, not just how they are tiled). Mirrors
+    `KernelShapeParams` for the split kernel."""
+
+    token_rank_v: int
+    feature_rank_v: int
+    head_dim: int
+    n_rep: int
+
+
+@dataclass(frozen=True)
+class ReduceLaunchConfig:
+    """One fully-resolved tile/stage configuration for `_fused_decode_reduce_kernel`."""
+
+    num_stages: int
+    feature_rank_cap: int
+    shape: ReduceKernelShapeParams
+
+    @property
+    def block_rv_full(self) -> int:
+        """Full padded token-rank-V width -- NEVER reduced by the ladder (same
+        genuine problem-shape constant as `LaunchConfig.block_rv_full`; see
+        its docstring)."""
+        return max(16, _next_pow2(self.shape.token_rank_v))
+
+    @property
+    def block_fv(self) -> int:
+        """`_rank_block` for the V feature-rank axis, parameterised by the
+        rung's `feature_rank_cap` so a lower rung can chunk it finer (the
+        reduce kernel's feature loop is `for f0 in range(0, feature_rank_v,
+        BLOCK_FV)` -- a smaller cap is more chunks)."""
+        return _rank_block(self.shape.feature_rank_v, self.feature_rank_cap)
+
+    @property
+    def block_d(self) -> int:
+        return max(16, _next_pow2(self.shape.head_dim))
+
+    @property
+    def block_h(self) -> int:
+        return max(16, _next_pow2(self.shape.n_rep))
+
+
+def estimate_reduce_shared_mem_bytes(config: ReduceLaunchConfig) -> int:
+    """Conservative estimate of `_fused_decode_reduce_kernel`'s dynamic
+    shared-memory footprint in bytes (fp32, 4 bytes/element), modelling the
+    V-side-absorption EXPANSION loop -- the reduce kernel's shared-memory-
+    dominant region and the one that overflowed at the R3/`ctx_len=32768`/
+    `q_cap=512` shape."""
+    brv = config.block_rv_full
+    bfv = config.block_fv
+    bd = config.block_d
+    bh = config.block_h
+
+    pipelined_elems = (
+        brv * bfv  # core_blk
+        + bd * bfv  # ff_blk
+    )
+    single_buffered_elems = (
+        bh * brv  # s_merged
+        + bh * bfv  # mid
+    )
+    total_elems = config.num_stages * pipelined_elems + single_buffered_elems
+    return total_elems * _FP32_BYTES
+
+
+# Fixed reduce-kernel ladder; shape-derived blocks are not varied.
+_DEFAULT_REDUCE_LADDER: tuple[tuple[int, int], ...] = (
+    (_PRODUCTION_NUM_STAGES, _PRODUCTION_RANK_CAP),  # rung 0: production defaults
+    (1, _PRODUCTION_RANK_CAP),  # rung 1: num_stages 2 -> 1
+    (1, 16),  # rung 2: also halve the feature-rank block cap
+)
+
+
+@dataclass(frozen=True)
+class SelectedReduceLaunchConfig:
+    """Result of `select_reduce_launch_config`: the chosen
+    `ReduceLaunchConfig`, its estimated footprint, the limit it was checked
+    against, and which rung of the ladder it came from (0 == production
+    defaults)."""
+
+    config: ReduceLaunchConfig
+    estimated_bytes: int
+    limit_bytes: int
+    rung_index: int
+
+
+def select_reduce_launch_config(
+    shape: ReduceKernelShapeParams,
+    limit_bytes: int,
+    ladder: tuple[tuple[int, int], ...] = _DEFAULT_REDUCE_LADDER,
+) -> SelectedReduceLaunchConfig:
+    """Walk `ladder` in order and return the first rung whose estimated
+    reduce-kernel shared-memory requirement fits under `limit_bytes`. Same
+    pure-function contract as `select_launch_config` (no `triton`/`torch.cuda`
+    at import time, deterministic, raises rather than silently falling back)."""
+    if not ladder:
+        raise RuntimeError(
+            "FlashJoLT fused decode reduce kernel: select_reduce_launch_config "
+            "called with an empty ladder -- there is no rung to try, so no launch "
+            "configuration can be selected."
+        )
+    last_config: ReduceLaunchConfig | None = None
+    last_bytes: int | None = None
+    for rung_index, (num_stages, feature_rank_cap) in enumerate(ladder):
+        config = ReduceLaunchConfig(
+            num_stages=num_stages,
+            feature_rank_cap=feature_rank_cap,
+            shape=shape,
+        )
+        needed = estimate_reduce_shared_mem_bytes(config)
+        logger.info(
+            "flashjolt fused-decode REDUCE launch-config rung %d: num_stages=%d "
+            "feature_rank_cap=%d -> estimated %d bytes (limit %d bytes)",
+            rung_index, num_stages, feature_rank_cap, needed, limit_bytes,
+        )
+        if needed <= limit_bytes:
+            return SelectedReduceLaunchConfig(
+                config=config, estimated_bytes=needed, limit_bytes=limit_bytes, rung_index=rung_index,
+            )
+        last_config, last_bytes = config, needed
+
+    raise RuntimeError(
+        "FlashJoLT fused decode reduce kernel: no launch configuration in the "
+        f"{len(ladder)}-rung reduce ladder fits the device's shared-memory limit. "
+        f"Smallest rung tried (num_stages={last_config.num_stages}, "
+        f"feature_rank_cap={last_config.feature_rank_cap}) needs an estimated "
+        f"{last_bytes} bytes; the device provides {limit_bytes} bytes. Shape: "
+        f"token_rank_v={shape.token_rank_v}, feature_rank_v={shape.feature_rank_v}, "
+        f"head_dim={shape.head_dim}, n_rep={shape.n_rep}. This is a hard failure by "
+        "design: the launch-config selector never silently falls back to a different "
+        "attention path -- that decision belongs solely to "
         "integration/flashjolt_attention.py's preflight gate."
     )
 

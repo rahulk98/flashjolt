@@ -317,6 +317,122 @@ def test_select_with_an_empty_ladder_raises_runtime_error_not_attribute_error():
         lc.select_launch_config(_SMALL_SHAPE, limit_bytes=10**9, ladder=())
 
 
+# ------------------------------------------- reduce-kernel launch config
+# The reduce kernel (`_fused_decode_reduce_kernel`) merges the split-kernel
+# partials and expands the absorbed rank-sized V state; its shared-memory
+# footprint (`core_blk` = (BLOCK_RV_FULL, BLOCK_FV), `ff_blk` = (BLOCK_D,
+# BLOCK_FV), pipelined) can overflow the same A100 limit at the R3 /
+# ctx_len=32768 / q_cap=512 shape (token_rank_v=512). These tests exercise
+# `select_reduce_launch_config` and its estimator exactly like the split
+# kernel's above, including the byte-calibrated rung-0/rung-1 figures.
+
+_REDUCE_R3_CTX32K_SHAPE = lc.ReduceKernelShapeParams(
+    token_rank_v=512,
+    feature_rank_v=128,
+    head_dim=128,
+    n_rep=4,
+)
+
+_REDUCE_R3_CTX16K_SHAPE = lc.ReduceKernelShapeParams(
+    token_rank_v=256,
+    feature_rank_v=128,
+    head_dim=128,
+    n_rep=4,
+)
+
+_REDUCE_R2_SHAPE = lc.ReduceKernelShapeParams(
+    token_rank_v=128,
+    feature_rank_v=128,
+    head_dim=128,
+    n_rep=4,
+)
+
+
+def test_reduce_launch_config_derived_properties_for_calibration_shape():
+    cfg = lc.ReduceLaunchConfig(num_stages=2, feature_rank_cap=32, shape=_REDUCE_R3_CTX32K_SHAPE)
+    assert cfg.block_rv_full == 512  # NOT capped -- next_pow2(512)
+    assert cfg.block_fv == 32  # feature_rank_v=128 capped at 32
+    assert cfg.block_d == 128  # head_dim=128, already a power of 2
+    assert cfg.block_h == 16  # n_rep=4 floored to 16
+
+
+def test_reduce_estimator_reproduces_the_calibration_bytes_exactly():
+    cfg_ns2 = lc.ReduceLaunchConfig(num_stages=2, feature_rank_cap=32, shape=_REDUCE_R3_CTX32K_SHAPE)
+    cfg_ns1 = lc.ReduceLaunchConfig(num_stages=1, feature_rank_cap=32, shape=_REDUCE_R3_CTX32K_SHAPE)
+    assert lc.estimate_reduce_shared_mem_bytes(cfg_ns2) == 198656
+    assert lc.estimate_reduce_shared_mem_bytes(cfg_ns1) == 116736
+
+
+def test_reduce_estimator_is_monotonic_in_num_stages():
+    cfg_hi = lc.ReduceLaunchConfig(num_stages=2, feature_rank_cap=32, shape=_REDUCE_R3_CTX32K_SHAPE)
+    cfg_lo = lc.ReduceLaunchConfig(num_stages=1, feature_rank_cap=32, shape=_REDUCE_R3_CTX32K_SHAPE)
+    assert lc.estimate_reduce_shared_mem_bytes(cfg_lo) < lc.estimate_reduce_shared_mem_bytes(cfg_hi)
+
+
+def test_reduce_select_keeps_r3_ctx16k_on_rung0_at_the_a100_limit():
+    result = lc.select_reduce_launch_config(_REDUCE_R3_CTX16K_SHAPE, limit_bytes=166912)
+    assert result.rung_index == 0
+    assert result.config.num_stages == lc._PRODUCTION_NUM_STAGES
+    assert result.estimated_bytes == 116736
+    assert result.estimated_bytes <= 166912
+
+
+def test_reduce_select_keeps_r2_shape_on_rung0_at_the_a100_limit():
+    result = lc.select_reduce_launch_config(_REDUCE_R2_SHAPE, limit_bytes=166912)
+    assert result.rung_index == 0
+    assert result.config.num_stages == lc._PRODUCTION_NUM_STAGES
+
+
+def test_reduce_select_steps_to_num_stages_1_for_the_calibration_shape():
+    result = lc.select_reduce_launch_config(_REDUCE_R3_CTX32K_SHAPE, limit_bytes=166912)
+    assert result.rung_index == 1
+    assert result.config.num_stages == 1
+    assert result.config.block_fv == 32  # BLOCK_FV unchanged at rung 1
+    assert result.estimated_bytes == 116736
+    assert result.estimated_bytes <= 166912
+    assert lc.estimate_reduce_shared_mem_bytes(result.config) == result.estimated_bytes
+
+
+def test_reduce_select_steps_to_rung_2_feature_rank_cap_16_when_rung_1_still_overflows():
+    result = lc.select_reduce_launch_config(_REDUCE_R3_CTX32K_SHAPE, limit_bytes=100000)
+    assert result.rung_index == 2
+    assert result.config.num_stages == 1
+    assert result.config.block_fv == 16
+    assert result.estimated_bytes == 74752
+
+
+def test_reduce_select_keeps_the_preferred_config_at_a_huge_limit():
+    result = lc.select_reduce_launch_config(_REDUCE_R3_CTX32K_SHAPE, limit_bytes=10**9)
+    assert result.rung_index == 0
+    assert result.config.num_stages == lc._PRODUCTION_NUM_STAGES
+    assert result.config.feature_rank_cap == lc._PRODUCTION_RANK_CAP
+
+
+def test_reduce_select_raises_when_no_rung_fits():
+    with pytest.raises(RuntimeError, match="no launch configuration"):
+        lc.select_reduce_launch_config(_REDUCE_R3_CTX32K_SHAPE, limit_bytes=1000)
+
+
+def test_reduce_select_raise_message_names_required_and_available_bytes():
+    with pytest.raises(RuntimeError) as excinfo:
+        lc.select_reduce_launch_config(_REDUCE_R3_CTX32K_SHAPE, limit_bytes=1000)
+    message = str(excinfo.value)
+    assert "1000" in message  # the limit that was not met
+    smallest_rung = lc.ReduceLaunchConfig(num_stages=1, feature_rank_cap=16, shape=_REDUCE_R3_CTX32K_SHAPE)
+    assert str(lc.estimate_reduce_shared_mem_bytes(smallest_rung)) in message
+
+
+def test_reduce_select_is_deterministic_across_repeated_calls():
+    results = [lc.select_reduce_launch_config(_REDUCE_R3_CTX32K_SHAPE, limit_bytes=166912) for _ in range(5)]
+    assert len({r.rung_index for r in results}) == 1
+    assert len({r.estimated_bytes for r in results}) == 1
+
+
+def test_reduce_select_with_an_empty_ladder_raises_runtime_error():
+    with pytest.raises(RuntimeError, match="empty ladder"):
+        lc.select_reduce_launch_config(_REDUCE_R2_SHAPE, limit_bytes=10**9, ladder=())
+
+
 # --------------------------------------------------------- device query (CPU)
 
 

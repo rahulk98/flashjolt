@@ -1,5 +1,7 @@
 # FlashJoLT
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/rahulk98/flashjolt/blob/main/examples/quickstart.ipynb)
+
 FlashJoLT is a KV-cache compression library for HuggingFace transformer models. JoLT compresses the KV cache during prefill using a joint Tucker2 low-rank decomposition plus a JL-rotated, quantized residual. FlashJoLT is a Triton kernel that computes decode-time attention directly on the compressed factors, without ever reconstructing a dense KV cache. The library targets batch size 1 generation on LLaMA-family models (LLaMA, Mistral, Qwen2).
 
 ## Install

@@ -48,6 +48,21 @@ def test_flashjolt_getattr_rejects_unknown_name():
         flashjolt.this_attribute_does_not_exist
 
 
+def test_packaging_is_a_declared_runtime_dependency():
+    """Pins the packaging declaration: tensorly 0.9.0's pytorch backend
+    imports `packaging` without declaring it (neither do torch/numpy), so a
+    bare core install broke without it; the CI wheel-and-boundary job guards
+    the import, this guards the declaration."""
+    from importlib.metadata import requires
+
+    import packaging  # noqa: F401  - importable because flashjolt declares it
+
+    reqs = requires("flashjolt") or []
+    assert any(
+        r.split(";")[0].strip().lower().startswith("packaging") for r in reqs
+    )
+
+
 @pytest.mark.parametrize("name", ["JoltGeneration", "generate", "make_cache", "model_kv_shape"])
 def test_flashjolt_generation_names_resolve_lazily(name):
     assert getattr(flashjolt, name) is not None

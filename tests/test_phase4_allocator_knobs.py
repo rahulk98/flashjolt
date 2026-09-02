@@ -15,11 +15,11 @@ import torch
 
 from flashjolt.allocation import JointTuckerJLAllocator
 from flashjolt.allocation.base import BudgetSpec
-from flashjolt.decompositions import REGISTRY as DEC_REG
+from flashjolt.decompositions import Tucker2Partial
 
 
 def _decomp():
-    return DEC_REG["tucker2_partial"]()
+    return Tucker2Partial()
 
 
 def _kv_groups(seed: int = 0):
