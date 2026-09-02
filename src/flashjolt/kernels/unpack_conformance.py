@@ -87,8 +87,8 @@ Seven vector categories (`generate_conformance_vectors()`):
                   no sub-byte alignment (every element is a standalone byte
                   regardless of `start`), so it is skipped here.
 
-bits=0 (the "no residual term" sentinel in `ResidualPayload`/
-`CompressionSpec`) is DELIBERATELY excluded from these vectors: `unpack`
+bits=0 (the "no residual term" sentinel in `ResidualPayload`) is
+DELIBERATELY excluded from these vectors: `unpack`
 itself has no bits=0 branch (division by `8 // bits` would raise
 ZeroDivisionError), and production code never calls `unpack`/`unpack_block`
 at bits=0 in the first place -- `reconstruct_dense`/`_reconstruct_block`

@@ -12,15 +12,13 @@ Set the env var to point at a sample directory layout produced by
 Each directory holds layer_XX_k_pre_rope.pt, layer_XX_k_post_rope.pt,
 layer_XX_v.pt and a metadata.json.
 
-Run:
-    python codebase/tests/integration/test_compressed_cache_real_kv.py
+Run: pytest tests/integration/test_compressed_cache_real_kv.py
 """
 
 from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -196,28 +194,3 @@ def test_seq_length_accounting() -> None:
     assert cache.get_seq_length(0) == T_prefill + 1
     print(f"  prefill={T_prefill}  after-decode={cache.get_seq_length(0)}  "
           f"k_full.shape={tuple(k_full.shape)}")
-
-
-def main() -> int:
-    tests = [
-        test_round_trip_at_ratio_2,
-        test_ratio_monotone_error,
-        test_seq_length_accounting,
-    ]
-    failed = 0
-    for t in tests:
-        print(f"\n[{t.__name__}]")
-        try:
-            t()
-        except AssertionError as e:
-            failed += 1
-            print(f"  FAIL: {e}")
-        except Exception as e:
-            failed += 1
-            print(f"  ERROR: {type(e).__name__}: {e}")
-    print(f"\n{'=' * 60}\n{len(tests) - failed}/{len(tests)} passed")
-    return 1 if failed else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

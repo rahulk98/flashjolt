@@ -43,10 +43,8 @@ def payload_quant_bytes(shape: tuple[int, ...], bits: int) -> int:
 
     Pure integer math (no torch), so rank solvers can price a candidate
     factor shape WITHOUT materializing it. This is the single source of
-    truth for the applied quantizer's byte count; it is mirrored by
-    `experiments.downstream.byte_accounting.block_quant_bytes(shape, bits,
-    seed_bytes=0, block_axis=largest_axis(shape))` and parity-tested against
-    it, so the price and the applied scheme can never drift apart.
+    truth for the applied quantizer's byte count, parity-tested against the
+    applied scheme so the price and the applied scheme can never drift apart.
     """
     if bits not in (2, 4, 8):
         raise ValueError(f"bits must be 2, 4, or 8; got {bits}")
@@ -89,9 +87,7 @@ def quantize_dequantize_block(x: torch.Tensor, bits: int) -> tuple[torch.Tensor,
     Returns:
         x_hat: dequantized tensor, same shape/dtype as `x`.
         nbytes: `ceil(numel * bits / 8) + n_blocks * SCALE_BYTES`, matching
-            `experiments.downstream.byte_accounting.block_quant_bytes(
-            x.shape, bits, seed_bytes=0, block_axis=largest_axis(x.shape))`
-            exactly (parity-tested).
+            `payload_quant_bytes(x.shape, bits)` exactly (parity-tested).
     """
     if bits not in (2, 4, 8):
         raise ValueError(f"bits must be 2, 4, or 8; got {bits}")

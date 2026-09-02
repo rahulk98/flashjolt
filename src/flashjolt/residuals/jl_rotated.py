@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .base import EncodedResidual, ResidualEncoder
+from .base import EncodedResidual
 from ._quant import SCALE_BYTES, SEED_BYTES, pack, quant_range, unpack
 
 
@@ -19,7 +19,7 @@ class _JLPayload:
     orig_dtype: torch.dtype
 
 
-class JLRotatedResidual(ResidualEncoder):
+class JLRotatedResidual:
     """Random-orthogonal rotation along the last dim, then per-row quantisation.
 
     The rotation smooths heavy-tailed coordinates (QuaRot/SpinQuant style); the

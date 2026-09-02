@@ -49,7 +49,7 @@ def _parse_args(argv) -> argparse.Namespace:
              "otherwise. require: hard-fail (nonzero exit) if the fused "
              "kernel does not latch.",
     )
-    parser.add_argument("--max-new-tokens", type=int, default=64, dest="max_new_tokens")
+    parser.add_argument("--max-new-tokens", type=int, default=64)
     parser.add_argument(
         "--dtype", choices=("auto", "float32", "bfloat16", "float16"), default="auto"
     )

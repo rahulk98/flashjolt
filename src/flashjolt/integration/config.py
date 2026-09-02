@@ -19,8 +19,6 @@ class CompressedCacheConfig:
 
     # Method.
     decomposition: str = "tucker2_partial_lowrank"
-    allocation: str = "tucker+jl_joint"
-    residual: str = "jl_rotated"
 
     # Mode-2 randomized-SVD cap for ``decomposition="tucker2_partial_lowrank"``.
     # ``None`` -> auto-select via the T-aware ``resolve_q_cap`` policy: a
@@ -35,27 +33,12 @@ class CompressedCacheConfig:
 
     # Grouping across layers.
     grouping: str = "adaptive"
-    alignment_source: str = "k_only"
 
     # Numeric.
     #
-    # `dtype_bytes` is the byte-per-element convention `Approximation.
-    # footprint_bytes(dtype_bytes)` prices EVERY Tucker mode at, core
-    # included. The actual bf16 storage cast (`Tucker4DApproximation.
-    # cast_storage_bf16_`, applied unconditionally in `_compress_prefill`
-    # right after `fit()` returns) casts core/factors[2]/factors[3] to
-    # bfloat16 regardless of what `dtype_bytes` is set to here -- the two
-    # are independent knobs. At the default `dtype_bytes=2` they agree (bf16
-    # is 2 bytes/element) for those three tensors, so the priced ratio
-    # matches physical storage there; at any other `dtype_bytes` value (1 or
-    # 4; see the validator below), `footprint_bytes()` prices those tensors
-    # at a byte width they are NOT physically stored at, and priced bytes
-    # diverge from actual resident bytes for the whole approximation, not
-    # just the identity-factor gap `decompositions.base.Tucker4DApproximation`
-    # documents (which is specific to dtype_bytes=2). Passing dtype_bytes !=
-    # 2 with the current unconditional-bf16-cast code path is therefore a
-    # deliberately unfaithful byte accounting, not a supported alternate
-    # storage format.
+    # `dtype_bytes` is the byte-per-element pricing convention `Approximation.
+    # footprint_bytes` uses; storage is bf16 (2 bytes/element), so this stays
+    # pinned at 2.
     dtype_bytes: int = 2
     residual_seed: int = 0
 
@@ -122,22 +105,6 @@ class CompressedCacheConfig:
                 "R-keyed auto-policy needs a target_compression_ratio. Either "
                 "pass q_cap=32|64|... or use decomposition='tucker2_partial'."
             )
-        if self.allocation != "tucker+jl_joint":
-            raise ValueError(
-                "v1 only supports allocation='tucker+jl_joint'; "
-                f"got {self.allocation!r}"
-            )
-        if self.residual != "jl_rotated":
-            raise ValueError(
-                "v1 only supports residual='jl_rotated'; "
-                f"got {self.residual!r}"
-            )
-        if self.alignment_source not in ("k_only", "v_only", "joint"):
-            raise ValueError(
-                f"alignment_source must be k_only/v_only/joint; got {self.alignment_source!r}"
-            )
-        if self.dtype_bytes not in (1, 2, 4):
-            raise ValueError(f"dtype_bytes must be 1/2/4; got {self.dtype_bytes}")
         if self.fused not in ("off", "auto", "require"):
             raise ValueError(
                 f"fused must be one of ('off', 'auto', 'require'); got {self.fused!r}"

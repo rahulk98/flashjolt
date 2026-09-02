@@ -1,6 +1,6 @@
 """Tests for the decode-ready layer cache in `CompressedKVCache` (2026-06-09).
 
-Run directly:  python codebase/tests/test_compressed_cache_decode_path.py
+Run: pytest tests/test_compressed_cache_decode_path.py
 
 The decode path caches the FINAL post-RoPE, attention-dtype prefill
 reconstruction per layer (instead of the earlier pre-RoPE float32 entries)
@@ -20,9 +20,6 @@ synthetic tensors) and verify:
 """
 
 from __future__ import annotations
-
-import sys
-from pathlib import Path
 
 import torch
 
@@ -311,29 +308,3 @@ def test_pre_rope_analysis_path_survives_group_release() -> None:
     assert k_pre.shape == (1, N_KV, T_PREFILL, D_H)
     assert k_pre.dtype == torch.float32
     assert v_recon.dtype == torch.float32
-
-
-def main() -> int:
-    test_decode_outputs_match_reference()
-    print("OK test_decode_outputs_match_reference")
-    test_cache_hit_path_bitwise_stable_across_steps()
-    print("OK test_cache_hit_path_bitwise_stable_across_steps")
-    test_group_caches_released_after_full_pass()
-    print("OK test_group_caches_released_after_full_pass")
-    test_decode_ready_cache_uses_attention_dtype()
-    print("OK test_decode_ready_cache_uses_attention_dtype")
-    test_long_context_gate_skips_layer_cache()
-    print("OK test_long_context_gate_skips_layer_cache")
-    test_group_caches_released_again_after_dtype_change_rebuild()
-    print("OK test_group_caches_released_again_after_dtype_change_rebuild")
-    test_layer_entries_own_storage_when_no_residual_fp32()
-    print("OK test_layer_entries_own_storage_when_no_residual_fp32")
-    test_pre_rope_analysis_path_survives_group_release()
-    print("OK test_pre_rope_analysis_path_survives_group_release")
-    test_reset_captures_fresh_rope_table_not_stale_one()
-    print("OK test_reset_captures_fresh_rope_table_not_stale_one")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -19,47 +19,6 @@ class Approximation(ABC):
     @abstractmethod
     def footprint_bytes(self, dtype_bytes: int = 2) -> int: ...
 
-    def payload_tensors(self) -> list[torch.Tensor]:
-        """Tensors this approximation stores persistently (e.g. a Tucker
-        core + factor matrices). Default: none -- a safe fallback for
-        subclasses that don't opt into `quantize_payload_`.
-        """
-        return []
-
-    def quantize_payload_(self, bits: int) -> None:
-        """In-place quantize-dequantize (Q-DQ) every tensor returned by
-        `payload_tensors()` to `bits` bits/element
-        (`flashjolt.residuals._quant.quantize_dequantize_block`), and
-        record the achieved bit-width so a subsequent `footprint_bytes()`
-        call prices the payload at `bits` (plus per-block fp32 scales)
-        instead of the default `dtype_bytes` convention.
-
-        Mutates the payload tensors in place (`Tensor.copy_`), so any other
-        object already holding a reference to them (e.g. a cached
-        reconstruction) sees the quantized values on its next use -- this
-        applies the quantization for real; it is not a hypothetical
-        re-pricing.
-
-        Raises NotImplementedError if `payload_tensors()` returns an empty
-        list (the subclass has not opted in).
-        """
-        from ..residuals._quant import quantize_dequantize_block
-
-        tensors = self.payload_tensors()
-        if not tensors:
-            raise NotImplementedError(
-                f"{type(self).__name__} has no payload tensors to quantize "
-                "(payload_tensors() returned an empty list); override it to "
-                "support quantize_payload_."
-            )
-        total_bytes = 0
-        for t in tensors:
-            x_hat, nbytes = quantize_dequantize_block(t, bits)
-            t.copy_(x_hat)
-            total_bytes += nbytes
-        self._quant_bits = int(bits)
-        self._quant_bytes = int(total_bytes)
-
 
 class Decomposition(ABC):
     @abstractmethod
@@ -92,9 +51,8 @@ class Tucker4DApproximation(Approximation):
     returns) -- this is what makes `footprint_bytes(dtype_bytes=2)` (the
     default, matching bf16) a PHYSICALLY REAL price instead of a modeling
     fiction; before this change the byte model priced fp32-resident factors
-    at the bf16 convention (see `mem_tucker4d_compressed`'s docstring
-    history / `notes.md` 2026-07-2x for the ctx8192 ratio-2 17.2 MiB priced
-    vs. 22.4 MiB resident gap this closes). `factors[0]`/`factors[1]` (the
+    at the bf16 convention (the ctx8192 ratio-2 case priced 17.2 MiB vs.
+    22.4 MiB resident, a gap this closes). `factors[0]`/`factors[1]` (the
     identity factors) are left in fp32 and NOT cast: `mem_tucker4d_compressed`
     already counts them at negligible size (`dims[0]**2 + dims[1]**2`
     elements -- group-size-squared plus head-count-squared, orders of
@@ -129,11 +87,6 @@ class Tucker4DApproximation(Approximation):
     ranks: tuple[int, ...]
     shape: tuple[int, ...]
     orig_dtype: torch.dtype
-    # Set by `quantize_payload_` (base class); None means "not quantized" --
-    # footprint_bytes then falls back to the dtype_bytes convention below.
-    # This keeps quant_bits=None byte-identical to pre-quantization behavior.
-    _quant_bits: int | None = None
-    _quant_bytes: int | None = None
 
     def cast_storage_bf16_(self) -> None:
         """In-place storage-dtype cast: `core` and the fitted (non-identity)
@@ -167,12 +120,7 @@ class Tucker4DApproximation(Approximation):
         X_hat = tl.tucker_to_tensor((core32, factors32))
         return X_hat.to(self.orig_dtype)
 
-    def payload_tensors(self) -> list[torch.Tensor]:
-        return [self.core, *self.factors]
-
     def footprint_bytes(self, dtype_bytes: int = 2) -> int:
-        if self._quant_bits is not None:
-            return int(self._quant_bytes)
         # Local import: breaks a circular import (allocation.base imports
         # decompositions.base at module scope).
         from ..allocation.memory import mem_tucker4d_compressed

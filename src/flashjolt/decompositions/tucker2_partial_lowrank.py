@@ -18,8 +18,7 @@ class Tucker2PartialMode2LowRank(Tucker2Partial):
     (token-mode) SVD inside ``hosvd_singular_values`` and ``fit`` for
     ``torch.svd_lowrank(q=q_cap)``. Mode 3 (head-dim) keeps the exact SVD;
     mode-3 low-rank was tested and rejected because K-error movement above
-    R=4 was too large (see ``codebase/experiments/tucker_joint_fast`` ratio
-    sweeps for the empirical justification).
+    R=4 was too large.
 
     Correctness note (tail-mass accounting). The truncated low-rank SVD
     discards everything past ``q_cap``. The joint rank-and-bits allocator
@@ -44,12 +43,11 @@ class Tucker2PartialMode2LowRank(Tucker2Partial):
     unfolding: ``G = U diag(sigma^2) U.T``. Same subspace and same spectrum in
     exact arithmetic, at BLAS-3 matmul cost plus an O(d_h^3) eigensolve:
     measured 38x-87x faster for the spectrum and 68x-164x for the factor on
-    CPU at production shapes (``experiments/tucker_joint_fast/
-    bench_decode_mode3_local.py``, 2026-06-09), worth ~1.8x on the end-to-end
+    CPU at production shapes, worth ~1.8x on the end-to-end
     alloc+fit call. Numerics: the Gram product squares the condition number,
     so singular values below ~sqrt(eps_fp32) * sigma_1 lose accuracy;
     benign for KV caches because (a) mode-3 spectra are well-conditioned
-    (sigma_1/sigma_min <= ~30, results.md section 1.1) and (b) the allocator
+    (sigma_1/sigma_min <= ~30) and (b) the allocator
     consumes tail *energies* (sums of sigma^2 = Gram eigenvalues), preserved
     by the trace identity. The eigensolve runs in float64 on the tiny Gram
     matrix for solver robustness at negligible cost.
@@ -163,8 +161,7 @@ class Tucker2PartialMode2LowRank(Tucker2Partial):
         return tuple(ranks)
 
 
-# T-aware q_cap schedule constants. See
-# ``docs/superpowers/specs/2026-06-08-t-aware-qcap-policy-design.md``.
+# T-aware q_cap schedule constants.
 QCAP_ALPHA_DENOM = 32  # q_alpha = ceil(T / 32); pins q_cap=32 at the validated T=1024 point
 QCAP_HARD_MAX = 512    # speedup guard; no binding through T=16384
 
@@ -184,7 +181,7 @@ def resolve_q_cap(
     length.
 
     The mode-2 (token-mode) effective rank of a KV cache scales with ``T``
-    (``results.md`` §1.1: K needs 228/1024, V 563/1024 components at T=1024),
+    (K needs 228/1024, V 563/1024 components at T=1024),
     so a constant cap captures a shrinking fraction of token-mode energy as
     ``T`` grows and the K-error delta widens at long context. The cap therefore
     grows linearly in ``T`` to hold the captured fraction constant:

@@ -13,14 +13,12 @@ Env vars:
   MAX_NEW      number of decoded tokens (default: 16)
   RATIO        compression ratio for the parity check (default: 2.0)
 
-Run:
-    python codebase/tests/integration/test_compressed_cache.py
+Run: pytest tests/integration/test_compressed_cache.py
 """
 
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -221,31 +219,3 @@ def test_persistent_memory_drops() -> None:
     assert 0.75 * target <= achieved <= 1.5 * target, (
         f"achieved ratio {achieved:.3f} far from target {target:.3f}"
     )
-
-
-def main() -> int:
-    if not _HAS_TRANSFORMERS:
-        print(f"  SKIP all: transformers not importable ({_IMPORT_ERR})")
-        return 0
-    tests = [
-        test_generation_parity_at_high_quality,
-        test_generation_no_nan_runs_to_completion,
-        test_persistent_memory_drops,
-    ]
-    failed = 0
-    for t in tests:
-        print(f"\n[{t.__name__}]")
-        try:
-            t()
-        except AssertionError as e:
-            failed += 1
-            print(f"  FAIL: {e}")
-        except Exception as e:
-            failed += 1
-            print(f"  ERROR: {type(e).__name__}: {e}")
-    print(f"\n{'=' * 60}\n{len(tests) - failed}/{len(tests)} passed")
-    return 1 if failed else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

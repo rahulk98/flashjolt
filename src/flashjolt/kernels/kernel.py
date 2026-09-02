@@ -1,7 +1,6 @@
-"""FlashJoLT Steps 3-5: Triton kernels reproducing `reference.reconstruct_dense`,
-`reference.reconstruct_dense_k_post_rope`, and `reference.attention_on_factors`
-(restricted to batch=1/query-length=1 decode) on GPU, plus an automatic CPU
-fallback for each.
+"""FlashJoLT Step 5: the Triton fused decode-attention kernel reproducing
+`reference.attention_on_factors` (restricted to batch=1/query-length=1
+decode) on GPU, plus an automatic CPU fallback.
 
 Target math (frozen contract, `layout.py`, restated):
 
@@ -10,15 +9,17 @@ Target math (frozen contract, `layout.py`, restated):
     K[h,t,:]     = RoPE(K_low[h,t,:] + K_res[h,t,:])
 
 V is identical, MINUS the RoPE step -- V is never rotated anywhere in this
-file, at any point (see the "RoPE (Step 4)" section below for the K-only
-RoPE kernel and its CRITICAL INVARIANT comment). This file is PURE DEVICE
-MATH: it knows only plain tensors and the `layout.py` dataclasses -- no
-transformers, no LLaMA/Mistral, no `Cache` class.
+file, at any point (see the "fused decode attention (Step 5)" section below
+for the register-resident RoPE applied to K during reconstruction and its
+CRITICAL INVARIANT comment). This file is PURE DEVICE MATH: it knows only
+plain tensors and the `layout.py` dataclasses -- no transformers, no
+LLaMA/Mistral, no `Cache` class.
 
-One Triton program per (kv_head, token block): the whole per-block
-computation happens in registers, with no intermediate `(kv_heads, T,
-head_dim)`-sized buffer ever materialized, and no decoded-codes array ever
-written to global memory -- the residual codes are decoded inline via
+Each program reconstructs K/V block-by-block entirely in registers as it
+streams through its assigned range of token blocks (see the Step 5 section
+comment for the exact split/grid design): no intermediate `(kv_heads, T,
+head_dim)`-sized buffer is ever materialized, and no decoded-codes array is
+ever written to global memory -- the residual codes are decoded inline via
 `triton_unpack._decode_lane`, the SAME device function `_unpack_block_kernel`
 uses, extracted there rather than duplicated (calling
 `triton_unpack.unpack_block_triton` from here was rejected for exactly the
@@ -27,14 +28,16 @@ reason its own module docstring gives: that would materialize a
 fused kernel).
 
 Two small matmuls happen per block, both via `tl.dot`:
-  1. `mid = U_T_blk @ core[slot, kv_head]`           -- (BLOCK_T, BLOCK_R) @ (BLOCK_R, BLOCK_F)
-  2. `low = mid @ feature_factor.T`                  -- (BLOCK_T, BLOCK_F) @ (BLOCK_F, BLOCK_D)
+  1. `mid = U_T_blk @ core[slot, kv_head]`           -- (BLOCK_T, BLOCK_RK) @ (BLOCK_RK, BLOCK_FK)
+  2. `low = mid @ feature_factor.T`                  -- (BLOCK_T, BLOCK_FK) @ (BLOCK_FK, BLOCK_D)
   3. (residual only) `res = rotated @ rotation`       -- (BLOCK_T, BLOCK_D) @ (BLOCK_D, BLOCK_D)
 Block sizes for the rank/feature axes are `max(16, next_power_of_2(actual))`
-CAPPED at `_BLOCK_RANK` (see that constant's comment: production token ranks
-reach 256 and feature ranks reach head_dim=128, so an UNCAPPED whole-rank
-tile overflows the A100's shared-memory limit -- measured OutOfResources at
-18 of 20 real Mistral grid points, 2026-07-20), padded with zero-masked
+CAPPED at the launch config's rank-block cap (`LaunchConfig.rank_cap`,
+selected per launch by `launch_config.select_launch_config` -- see that
+module's docstring): production token ranks reach 256 and feature ranks
+reach head_dim=128, so an UNCAPPED whole-rank tile overflows the A100's
+shared-memory limit -- measured OutOfResources at 18 of 20 real Mistral
+grid points, 2026-07-20 -- padded with zero-masked
 loads. Rank axes larger than the cap are TILED: the token-rank axis is a
 chunked CONTRACTION loop accumulating `mid` in fp32, and the feature-rank
 axis is a chunked outer loop accumulating `low` in fp32 -- the same
@@ -80,6 +83,7 @@ CUDA torch wheel on orion; do not add it to requirements.txt/pyproject.toml
 
 from __future__ import annotations
 
+import functools
 import logging
 from dataclasses import dataclass
 
@@ -105,430 +109,6 @@ if TRITON_AVAILABLE:
 
     from .triton_unpack import _decode_lane
 
-    @triton.jit
-    def _reconstruct_kernel(
-        token_factor_ptr, core_ptr, feature_factor_ptr,
-        packed_ptr, scale_ptr, rotation_ptr,
-        out_ptr,
-        T, token_rank, feature_rank, head_dim, n_kv, slot,
-        bits: tl.constexpr, vpb: tl.constexpr, HAS_RESIDUAL: tl.constexpr,
-        BLOCK_T: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_F: tl.constexpr, BLOCK_D: tl.constexpr,
-    ):
-        """One program reconstructs `(BLOCK_T, head_dim)` fp32 elements for
-        ONE kv head and ONE token block -- the same block granularity as
-        `reference._reconstruct_block`, computed via `tl.dot` matmuls
-        entirely in registers. The token-rank and feature-rank axes are
-        TILED in `BLOCK_R`/`BLOCK_F`-sized chunks (see the module docstring's
-        shared-memory note): the token-rank axis is a contraction axis for
-        stage 1 (partial `mid` products accumulate in fp32), and the
-        feature-rank axis chunks stage 2's `low` accumulation the same way,
-        so no whole-rank tile ever has to fit in shared memory at production
-        ranks (token rank up to 256, feature rank up to head_dim=128).
-        """
-        pid_h = tl.program_id(0)
-        pid_t = tl.program_id(1)
-
-        t0 = pid_t * BLOCK_T
-        t_offsets = t0 + tl.arange(0, BLOCK_T)
-        t_mask = t_offsets < T
-
-        d_offsets = tl.arange(0, BLOCK_D)
-        d_mask = d_offsets < head_dim
-        core_head_base = (slot * n_kv + pid_h) * token_rank * feature_rank
-
-        # low = (U_T_blk @ core[slot, kv_head]) @ feature_factor.T, with the
-        # feature-rank axis chunked (outer loop, accumulating `low`) and the
-        # token-rank axis chunked (inner loop, a contraction accumulating
-        # `mid`) -- fp32 accumulation and input_precision="ieee" on every
-        # partial tl.dot, so only the (associativity-level) summation order
-        # differs from an unchunked matmul; a single-chunk rank collapses to
-        # exactly the old whole-rank tl.dot with zero-masked padding.
-        low = tl.zeros((BLOCK_T, BLOCK_D), dtype=tl.float32)
-        for f0 in range(0, feature_rank, BLOCK_F):
-            f_offsets = f0 + tl.arange(0, BLOCK_F)
-            f_mask = f_offsets < feature_rank
-            # Stage 1: mid = U_T_blk @ core[slot, kv_head]  -- (BLOCK_T, BLOCK_F)
-            mid = tl.zeros((BLOCK_T, BLOCK_F), dtype=tl.float32)
-            for r0 in range(0, token_rank, BLOCK_R):
-                r_offsets = r0 + tl.arange(0, BLOCK_R)
-                r_mask = r_offsets < token_rank
-                u_blk = tl.load(
-                    token_factor_ptr + t_offsets[:, None] * token_rank + r_offsets[None, :],
-                    mask=t_mask[:, None] & r_mask[None, :], other=0.0,
-                ).to(tl.float32)
-                core_blk = tl.load(
-                    core_ptr + core_head_base + r_offsets[:, None] * feature_rank + f_offsets[None, :],
-                    mask=r_mask[:, None] & f_mask[None, :], other=0.0,
-                ).to(tl.float32)
-                mid += tl.dot(u_blk, core_blk, input_precision="ieee")
-
-            # Stage 2: low += mid @ feature_factor[:, f_chunk].T  -- (BLOCK_T, BLOCK_D)
-            ff_blk = tl.load(
-                feature_factor_ptr + d_offsets[:, None] * feature_rank + f_offsets[None, :],
-                mask=d_mask[:, None] & f_mask[None, :], other=0.0,
-            ).to(tl.float32)
-            low += tl.dot(mid, tl.trans(ff_blk), input_precision="ieee")
-
-        if HAS_RESIDUAL:
-            # Absolute flat index matches reference._reconstruct_block's
-            # elem_start = kv_head*T*head_dim + t*head_dim + d layout.
-            idx = (pid_h * T + t_offsets[:, None]) * head_dim + d_offsets[None, :]
-            lane_mask = t_mask[:, None] & d_mask[None, :]
-            codes = _decode_lane(packed_ptr, idx, lane_mask, bits, vpb).to(tl.float32)
-            scale_blk = tl.load(scale_ptr + pid_h * T + t_offsets, mask=t_mask, other=0.0).to(tl.float32)
-            rotated = codes * scale_blk[:, None]
-            rot_blk = tl.load(
-                rotation_ptr + d_offsets[:, None] * head_dim + d_offsets[None, :],
-                mask=d_mask[:, None] & d_mask[None, :], other=0.0,
-            ).to(tl.float32)
-            res = tl.dot(rotated, rot_blk, input_precision="ieee")
-            low = low + res
-
-        out_offsets = (pid_h * T + t_offsets[:, None]) * head_dim + d_offsets[None, :]
-        tl.store(out_ptr + out_offsets, low, mask=t_mask[:, None] & d_mask[None, :])
-
-
-_BLOCK_T = 64  # fixed token-block size; T > 64 exercises multiple program launches along axis 1
-# Chunk cap for the token-rank / feature-rank axes of EVERY kernel in this
-# file (see module docstring): production ranks (token rank up to 256 from
-# the allocator's q_cap schedule at ctx 8192, feature rank up to
-# head_dim=128) made whole-rank `max(16, next_power_of_2(rank))` tiles
-# overflow the A100's 166912-byte shared-memory limit (measured
-# OutOfResources, 192512-696320 bytes required, orion 2026-07-20). Ranks at
-# or below the cap keep their exact old single-tile path; larger ranks are
-# tiled in `_BLOCK_RANK`-sized chunks with fp32 accumulation across chunks.
-_BLOCK_RANK = 32
-
-
-def _rank_block(rank: int) -> int:
-    """Power-of-two `tl.dot`-compatible block size for a rank axis: at least
-    16 (tl.dot's lane floor), at most `_BLOCK_RANK` (shared-memory cap --
-    larger ranks loop over chunks instead of widening the tile)."""
-    return min(_BLOCK_RANK, max(16, triton.next_power_of_2(rank)))
-
-
-def reconstruct_dense_triton(
-    tucker: TuckerGroupFactors,
-    residual: ResidualPayload | None,
-    slot: int,
-    out_dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
-    """Triton implementation of `reference.reconstruct_dense`'s exact
-    signature and semantics. Requires `tucker`'s tensors to already be on a
-    CUDA device with Triton available; use `reconstruct_dense()` below for
-    automatic dispatch instead of calling this directly.
-
-    `out_dtype` (Step 4, "attention dtype conversion"): the kernel itself is
-    unchanged and still accumulates and stores in fp32 -- `out_dtype` only
-    controls a cast APPLIED AFTER that fp32 result is complete, so
-    "accumulate in fp32, then cast to the attention compute dtype" holds
-    literally regardless of which dtype is requested. Defaults to fp32 so
-    every existing caller (and the Step 3 test suite) is unaffected.
-    """
-    if not TRITON_AVAILABLE:
-        raise RuntimeError(
-            "reconstruct_dense_triton() called but `triton` is not importable in "
-            "this environment -- use reconstruct_dense() for automatic CPU "
-            "fallback, or run this on a host with a CUDA Triton install."
-        )
-    if not torch.cuda.is_available() or not tucker.core.is_cuda:
-        raise RuntimeError(
-            "reconstruct_dense_triton() requires tucker tensors on a CUDA device "
-            f"with CUDA available; got tucker.core.device={tucker.core.device}, "
-            f"torch.cuda.is_available()={torch.cuda.is_available()}. Use "
-            "reconstruct_dense() for automatic CPU fallback."
-        )
-
-    n_kv = tucker.num_kv_heads
-    T = tucker.seq_len
-    head_dim = tucker.head_dim
-    token_rank = tucker.token_rank
-    feature_rank = tucker.feature_rank
-    device = tucker.core.device
-
-    core = tucker.core.contiguous()
-    token_factor = tucker.token_factor.contiguous()
-    feature_factor = tucker.feature_factor.contiguous()
-
-    has_residual = residual is not None and residual.bits > 0
-    if has_residual:
-        packed = residual.packed.contiguous()
-        scale = residual.scale.contiguous()
-        rotation = residual.rotation.contiguous()
-        bits = residual.bits
-        vpb = 1 if bits == 8 else 8 // bits
-    else:
-        # bits=0 sentinel (see layout.py's ResidualPayload docstring): skip
-        # the residual add entirely. Dummy 1-element placeholders satisfy
-        # the kernel's pointer-argument signature; HAS_RESIDUAL=False means
-        # the compiled kernel never dereferences them.
-        packed = torch.empty(1, dtype=torch.uint8, device=device)
-        scale = torch.empty(1, dtype=torch.float32, device=device)
-        rotation = torch.empty(1, dtype=torch.float32, device=device)
-        bits, vpb = 8, 1
-
-    out = torch.empty(n_kv, T, head_dim, dtype=torch.float32, device=device)
-
-    BLOCK_R = _rank_block(token_rank)
-    BLOCK_F = _rank_block(feature_rank)
-    BLOCK_D = max(16, triton.next_power_of_2(head_dim))
-    grid = (n_kv, triton.cdiv(T, _BLOCK_T))
-    _reconstruct_kernel[grid](
-        token_factor, core, feature_factor,
-        packed, scale, rotation,
-        out,
-        T, token_rank, feature_rank, head_dim, n_kv, slot,
-        bits=bits, vpb=vpb, HAS_RESIDUAL=has_residual,
-        BLOCK_T=_BLOCK_T, BLOCK_R=BLOCK_R, BLOCK_F=BLOCK_F, BLOCK_D=BLOCK_D,
-    )
-    return out if out_dtype == torch.float32 else out.to(out_dtype)
-
-
-# ------------------------------------------------------------- CPU fallback
-# Re-exported (not reimplemented) so the fallback is bit-for-bit the same
-# code already validated by `tests/test_flashjolt_reference.py`.
-
-reconstruct_dense_cpu = _reference.reconstruct_dense
-
-
-# ------------------------------------------------------------------ dispatch
-
-
-def reconstruct_dense(
-    tucker: TuckerGroupFactors,
-    residual: ResidualPayload | None,
-    slot: int,
-    out_dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
-    """Drop-in replacement for `reference.reconstruct_dense` with the
-    identical signature and semantics: dispatches to the Triton kernel when
-    a supported CUDA device is available, else automatically falls back to
-    `reference.reconstruct_dense`. Backend selection is reused verbatim from
-    `triton_unpack.select_backend` (not reimplemented).
-
-    `out_dtype` (Step 4): both backends compute the full fp32 result first
-    and cast only at the end (see `reconstruct_dense_triton`'s docstring);
-    defaults to fp32 so this matches `reference.reconstruct_dense` bit-for-
-    bit unless a caller explicitly opts into a lower-precision output.
-    """
-    backend = select_backend(tucker.core.device)
-    logger.info(
-        "reconstruct_dense dispatch: backend=%s device=%s slot=%s",
-        backend, tucker.core.device, slot,
-    )
-    if backend == "triton":
-        return reconstruct_dense_triton(tucker, residual, slot, out_dtype=out_dtype)
-    dense = reconstruct_dense_cpu(tucker, residual, slot)
-    return dense if out_dtype == torch.float32 else dense.to(out_dtype)
-
-
-# --------------------------------------------------------------- RoPE (Step 4)
-# In-kernel RoPE for reconstructed K. CRITICAL INVARIANT: compressed K is
-# stored PRE-RoPE (see layout.py's target-math docstring) and MUST have RoPE
-# applied during reconstruction; V is NEVER rotated, at any point, by
-# anything in this file. cos/sin are the MODEL-SUPPLIED tables (same
-# contract as `AttentionInputs.cos`/`.sin`) -- never regenerated from theta,
-# so scaled/dynamic RoPE variants are reproduced exactly instead of silently
-# diverging from the model.
-
-if TRITON_AVAILABLE:
-
-    @triton.jit
-    def _rope_kernel(
-        k_ptr, cos_ptr, sin_ptr, out_ptr,
-        T, head_dim, half,
-        BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr,
-    ):
-        """One program applies RoPE to ONE kv head's `(BLOCK_T, head_dim)`
-        slice of an already-reconstructed, PRE-RoPE dense K tensor, matching
-        `reference._rope_block` / `pre_rope_capture.apply_rope_to_k` exactly:
-
-            out = k * cos + rotate_half(k) * sin
-            rotate_half(k)[d] = -k[d + half]   for d < half
-            rotate_half(k)[d] =  k[d - half]   for d >= half
-            (half = head_dim // 2)
-
-        Triton has no intra-tile lane-shuffle primitive to permute an
-        already-computed register tile, but arbitrary-address global loads
-        ARE native -- so `k_shift` simply re-reads `k_ptr` a second time at
-        the shifted column offset (a plain memory gather via address
-        arithmetic, not a register permute) instead of trying to reindex `k`
-        in registers. Same block granularity (BLOCK_T token rows, one kv
-        head per program) as `_reconstruct_kernel` above, so a caller that
-        chains this after `_reconstruct_kernel`'s output launches the same
-        grid shape.
-        """
-        pid_h = tl.program_id(0)
-        pid_t = tl.program_id(1)
-        t0 = pid_t * BLOCK_T
-        t_offsets = t0 + tl.arange(0, BLOCK_T)
-        t_mask = t_offsets < T
-        d_offsets = tl.arange(0, BLOCK_D)
-        d_mask = d_offsets < head_dim
-        mask2d = t_mask[:, None] & d_mask[None, :]
-
-        d_shifted = tl.where(d_offsets < half, d_offsets + half, d_offsets - half)
-        sign = tl.where(d_offsets < half, -1.0, 1.0).to(tl.float32)
-
-        base = pid_h * T * head_dim
-        k = tl.load(
-            k_ptr + base + t_offsets[:, None] * head_dim + d_offsets[None, :],
-            mask=mask2d, other=0.0,
-        ).to(tl.float32)
-        k_shift = tl.load(
-            k_ptr + base + t_offsets[:, None] * head_dim + d_shifted[None, :],
-            mask=mask2d, other=0.0,
-        ).to(tl.float32)
-        cos = tl.load(
-            cos_ptr + t_offsets[:, None] * head_dim + d_offsets[None, :],
-            mask=mask2d, other=0.0,
-        ).to(tl.float32)
-        sin = tl.load(
-            sin_ptr + t_offsets[:, None] * head_dim + d_offsets[None, :],
-            mask=mask2d, other=0.0,
-        ).to(tl.float32)
-
-        out = k * cos + sign[None, :] * k_shift * sin
-        tl.store(
-            out_ptr + base + t_offsets[:, None] * head_dim + d_offsets[None, :],
-            out, mask=mask2d,
-        )
-
-
-def _apply_rope_triton(k_pre: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Apply RoPE (Triton, in-kernel) to a dense `(n_kv, T, head_dim)`
-    pre-RoPE K tensor. Internal helper for `reconstruct_dense_k_post_rope_triton`
-    only -- always fp32 in, fp32 out (the caller casts to the attention
-    compute dtype AFTER this returns, if requested; see that function).
-    """
-    if not TRITON_AVAILABLE:
-        raise RuntimeError(
-            "_apply_rope_triton() called but `triton` is not importable in this environment."
-        )
-    if not torch.cuda.is_available() or not k_pre.is_cuda:
-        raise RuntimeError(
-            "_apply_rope_triton() requires k_pre on a CUDA device with CUDA available; "
-            f"got k_pre.device={k_pre.device}, torch.cuda.is_available()={torch.cuda.is_available()}."
-        )
-    n_kv, T, head_dim = k_pre.shape
-    if head_dim % 2 != 0:
-        # rotate_half's chunk(2, dim=-1) is only an exact even split for even
-        # head_dim; every real RoPE head_dim (Mistral/LLaMA: 128) is even, so
-        # this rejects a case the kernel was never designed for instead of
-        # silently mis-rotating it.
-        raise ValueError(f"_apply_rope_triton: head_dim must be even for RoPE, got {head_dim}")
-    k_pre = k_pre.contiguous()
-    cos = cos.contiguous()
-    sin = sin.contiguous()
-    out = torch.empty_like(k_pre)
-    BLOCK_D = max(16, triton.next_power_of_2(head_dim))
-    grid = (n_kv, triton.cdiv(T, _BLOCK_T))
-    _rope_kernel[grid](
-        k_pre, cos, sin, out,
-        T, head_dim, head_dim // 2,
-        BLOCK_T=_BLOCK_T, BLOCK_D=BLOCK_D,
-    )
-    return out
-
-
-def reconstruct_dense_k_post_rope_triton(
-    tucker_k: TuckerGroupFactors,
-    residual_k: ResidualPayload | None,
-    slot: int,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    out_dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
-    """Triton implementation of `reference.reconstruct_dense_k_post_rope`:
-    reconstruct pre-RoPE K via `reconstruct_dense_triton` (fp32), apply RoPE
-    in-kernel via `_apply_rope_triton` (fp32), then cast the finished result
-    to `out_dtype` -- accumulate in fp32 throughout, cast only at the very
-    end (Step 4's "attention dtype conversion" requirement). `out_dtype`
-    defaults to fp32 so this matches `reference.reconstruct_dense_k_post_rope`
-    bit-for-bit unless a caller explicitly asks for the attention compute
-    dtype (e.g. bf16, for a future fused attention kernel).
-    """
-    k_pre = reconstruct_dense_triton(tucker_k, residual_k, slot)
-    k_post = _apply_rope_triton(k_pre, cos, sin)
-    return k_post if out_dtype == torch.float32 else k_post.to(out_dtype)
-
-
-reconstruct_dense_k_post_rope_cpu = _reference.reconstruct_dense_k_post_rope
-
-
-def reconstruct_dense_k_post_rope(
-    tucker_k: TuckerGroupFactors,
-    residual_k: ResidualPayload | None,
-    slot: int,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    out_dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
-    """Drop-in replacement for `reference.reconstruct_dense_k_post_rope`,
-    dispatching triton/cpu exactly like `reconstruct_dense` above.
-    """
-    backend = select_backend(tucker_k.core.device)
-    logger.info(
-        "reconstruct_dense_k_post_rope dispatch: backend=%s device=%s slot=%s",
-        backend, tucker_k.core.device, slot,
-    )
-    if backend == "triton":
-        return reconstruct_dense_k_post_rope_triton(
-            tucker_k, residual_k, slot, cos, sin, out_dtype=out_dtype
-        )
-    k_post = reconstruct_dense_k_post_rope_cpu(tucker_k, residual_k, slot, cos, sin)
-    return k_post if out_dtype == torch.float32 else k_post.to(out_dtype)
-
-
-# ------------------------------------------------------ dense decode tail (Step 4)
-# Plumbing only -- carries the ALREADY POST-RoPE dense decode tail alongside
-# the compressed-prefill reconstruction so a future fused attention kernel
-# (Step 5) can fold both through one online softmax. No softmax logic lives
-# here (that is Step 5's job, not this file's). A tail of None or
-# T_tail == 0 is treated as EXACTLY equivalent to no tail at all, matching
-# `reference.py::attention_on_factors`'s tail-handling guard.
-
-
-def reconstruct_dense_k_post_rope_with_tail(
-    tucker_k: TuckerGroupFactors,
-    residual_k: ResidualPayload | None,
-    slot: int,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    tail_k: torch.Tensor | None = None,
-    out_dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
-    """Compressed-prefill K (reconstructed + RoPE'd via
-    `reconstruct_dense_k_post_rope`) concatenated with the dense decode tail
-    K. `tail_k` is ALREADY POST-RoPE and is passed through completely
-    untouched -- no RoPE call anywhere near it -- since rotating it again
-    here would double-rotate positions the model already rotated once during
-    real generation.
-    """
-    prefill = reconstruct_dense_k_post_rope(tucker_k, residual_k, slot, cos, sin, out_dtype=out_dtype)
-    if tail_k is None or tail_k.shape[1] == 0:
-        return prefill
-    return torch.cat([prefill, tail_k.to(out_dtype)], dim=1)
-
-
-def reconstruct_dense_v_with_tail(
-    tucker_v: TuckerGroupFactors,
-    residual_v: ResidualPayload | None,
-    slot: int,
-    tail_v: torch.Tensor | None = None,
-    out_dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
-    """Compressed-prefill V (reconstructed via `reconstruct_dense`, no RoPE
-    ever, for either the prefill or the tail) concatenated with the dense
-    decode tail V. Same None/zero-length tail-equivalence as
-    `reconstruct_dense_k_post_rope_with_tail`.
-    """
-    prefill = reconstruct_dense(tucker_v, residual_v, slot, out_dtype=out_dtype)
-    if tail_v is None or tail_v.shape[1] == 0:
-        return prefill
-    return torch.cat([prefill, tail_v.to(out_dtype)], dim=1)
-
-
 # ------------------------------------------------------- fused decode attention (Step 5)
 # ONE Triton kernel computing the full attention output for a BATCH=1,
 # QUERY-LENGTH=1 decode step, folding the compressed prefill AND the dense
@@ -541,8 +121,7 @@ def reconstruct_dense_v_with_tail(
 # denominator_invariants` docstrings -- is mirrored here verbatim).
 #
 # Grid: flash-decoding style `grid=(n_kv, n_splits)` -- axis 0 is the
-# kv_head (same convention as `_reconstruct_kernel`/`_rope_kernel` above),
-# axis 1 SPLITS the key/token axis across programs. The original
+# kv_head, axis 1 SPLITS the key/token axis across programs. The original
 # `grid=(n_kv,)` launch was a severe occupancy bug: with Mistral's n_kv=8 it
 # put EIGHT programs on a 108-SM A100 (~7% of the device) and serialized the
 # entire T-token loop inside each program (measured 37.4ms at ctx 8192 r2 vs
@@ -582,9 +161,9 @@ def reconstruct_dense_v_with_tail(
 # Register-resident RoPE for the streamed K blocks (the whole point of this
 # step): rather than reconstructing pre-RoPE K into a buffer and then
 # rotating it (which would need an intra-tile lane permutation Triton has no
-# primitive for -- see `_rope_kernel`'s docstring, which dodges this by
-# re-reading a MATERIALIZED dense K a second time from global memory at a
-# shifted offset), this kernel instead reads `feature_factor`/`rotation` --
+# primitive for -- the only alternative would be re-reading a MATERIALIZED
+# dense K a second time from global memory at a shifted offset), this kernel
+# instead reads `feature_factor`/`rotation` --
 # both small O(head_dim x rank) factor matrices already resident in global
 # memory, NOT T-scaled -- a SECOND time at row/column-shifted offsets, and
 # forms `rotate_half(K_blk)` via a second small matmul against those shifted
@@ -653,8 +232,8 @@ if TRITON_AVAILABLE:
         two -- and `_fused_decode_reduce_kernel` merges the per-split states
         exactly (associative online-softmax merge). Nothing here scales with
         T beyond the fixed BLOCK_T tile live in registers at any instant --
-        the per-block K reconstruction is the SAME two/three `tl.dot`s as
-        `_reconstruct_kernel` above, just consumed immediately by the
+        the per-block K reconstruction is the same two/three `tl.dot`s
+        described in the module docstring, just consumed immediately by the
         attention math instead of being stored; V's low-rank part is never
         reconstructed at all (V-side absorption -- see the section comment
         and the prefill loop's comment), only its full-rank residual is
@@ -676,7 +255,8 @@ if TRITON_AVAILABLE:
         OutOfResources at 18 of 20 real grid points, orion 2026-07-20), so
         the low-rank reconstruction matmuls now tile their token-rank
         (contraction) and feature-rank (outer) axes the same way, capped at
-        `_BLOCK_RANK` -- see the prefill loop's comment below.
+        the launch config's rank-block cap -- see the prefill loop's comment
+        below.
         """
         pid_h = tl.program_id(0)  # kv_head index
         pid_s = tl.program_id(1)  # split index along the virtual block axis
@@ -727,7 +307,8 @@ if TRITON_AVAILABLE:
         # exact associative online-softmax merge, not a blend).
         #
         # The low-rank reconstruction matmuls tile BOTH rank axes (see the
-        # module docstring's shared-memory note and `_BLOCK_RANK`): the
+        # module docstring's shared-memory note and the launch config's
+        # rank-block cap): the
         # token-rank axis is a chunked CONTRACTION accumulating `mid_*` in
         # fp32, the feature-rank axis is a chunked outer loop accumulating
         # `low_*`/`v_blk` in fp32 -- the same technique BLOCK_DI already
@@ -809,9 +390,9 @@ if TRITON_AVAILABLE:
                 mask=t_mask[:, None] & d_mask[None, :], other=0.0,
             ).to(tl.float32)
             # RoPE applied entirely in registers to the just-reconstructed
-            # (pre-RoPE) low_k/low_k_shift tile -- CRITICAL INVARIANT
-            # mirrored from `_rope_kernel` above: compressed K is PRE-RoPE
-            # and must be rotated exactly once, here.
+            # (pre-RoPE) low_k/low_k_shift tile -- CRITICAL INVARIANT:
+            # compressed K is PRE-RoPE and must be rotated exactly once,
+            # here.
             k_blk = low_k * cos_blk + sign[None, :] * low_k_shift * sin_blk
 
             # ---- V-side ABSORPTION (the Step 5.5 optimisation): V carries
@@ -980,7 +561,7 @@ if TRITON_AVAILABLE:
 
         V-side absorption expansion: `out_low = ((sum_s c_s * s_s) @
         core_v[slot, pid_h]) @ feature_factor_v^T`, chunked at the same
-        `_BLOCK_RANK` cap as every other rank-axis matmul in this file, all
+        rank-block cap as every other rank-axis matmul in this file, all
         fp32 with input_precision="ieee". The zero-denominator convention is
         preserved bit-exactly: a row that accumulated no mass anywhere has
         every coefficient 0, so l == 0, acc == 0, merged s == 0, the
@@ -1009,7 +590,7 @@ if TRITON_AVAILABLE:
         # and the absorbed rank-sized V state s -- ONE loop over splits, all
         # three under the SAME coefficients. `s` is merged at its full
         # padded width (BLOCK_RV_FULL, a compile-time power of two) rather
-        # than in _BLOCK_RANK chunks: a chunked merge re-walks the split
+        # than in rank-block-cap-sized chunks: a chunked merge re-walks the split
         # axis once per chunk (measured on orion 2026-07-20: at ctx8192 r2,
         # token_rank_v=202 -> 7 chunks x 256 splits = 1792 sequential
         # iterations in this 8-program grid, which made the fused decode 41%
@@ -1072,10 +653,9 @@ if TRITON_AVAILABLE:
         )
 
 
-# Separate (smaller) token-block size from the reconstruction kernel's
-# `_BLOCK_T`=64: the fused decode kernel keeps several more BLOCK_T x
-# BLOCK_D tiles live at once per iteration (K, V, scores, ...), so a
-# smaller BLOCK_T leaves more shared-memory headroom at large head_dim.
+# The fused decode kernel keeps several BLOCK_T x BLOCK_D tiles live at once
+# per iteration (K, V, scores, ...), so a small BLOCK_T (32, vs. a naive
+# 64) leaves more shared-memory headroom at large head_dim.
 #
 # This is also rung 0's `block_t` in `launch_config.py`'s ladder (see that
 # module's `_PRODUCTION_BLOCK_T`) -- the actual per-call BLOCK_T used by
@@ -1103,7 +683,11 @@ _BLOCK_DI = 32
 # uncapped (T-independent) `n_splits_alloc` so peak decode memory does not
 # vary with prefill length.
 _SPLIT_WAVES = 4
-_SM_COUNT_CACHE: dict[int, int] = {}
+
+
+@functools.lru_cache(maxsize=None)
+def _num_sms_cached(idx: int) -> int:
+    return torch.cuda.get_device_properties(idx).multi_processor_count
 
 
 def _num_sms(device: torch.device) -> int:
@@ -1111,9 +695,7 @@ def _num_sms(device: torch.device) -> int:
     (`torch.cuda.get_device_properties` is a driver call; this runs on every
     decode step)."""
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    if idx not in _SM_COUNT_CACHE:
-        _SM_COUNT_CACHE[idx] = torch.cuda.get_device_properties(idx).multi_processor_count
-    return _SM_COUNT_CACHE[idx]
+    return _num_sms_cached(idx)
 
 
 def fused_decode_attention_cpu(
@@ -1216,6 +798,31 @@ class _FusedDecodePartials:
     rv_pad: int    # padded s row width == BLOCK_RV_FULL (power of two >= 16)
 
 
+def _residual_or_placeholder(
+    residual: ResidualPayload | None, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, bool]:
+    """`residual`'s tensors (contiguous), or a 1-element dummy placeholder
+    when `residual` is None or the bits=0 sentinel (see `ResidualPayload`'s
+    docstring). The placeholder is never dereferenced -- the kernel's
+    compile-time `HAS_RESIDUAL_*` flag gates every read of these pointers --
+    it only exists to satisfy the kernel's fixed pointer-argument signature.
+    Shared by the K and V residual setup in `_fused_decode_split_partials` so
+    both sides build their placeholders identically.
+    """
+    has_residual = residual is not None and residual.bits > 0
+    if not has_residual:
+        packed = torch.empty(1, dtype=torch.uint8, device=device)
+        scale = torch.empty(1, dtype=torch.float32, device=device)
+        rotation = torch.empty(1, dtype=torch.float32, device=device)
+        return packed, scale, rotation, 8, 1, False
+    bits = residual.bits
+    vpb = 1 if bits == 8 else 8 // bits
+    return (
+        residual.packed.contiguous(), residual.scale.contiguous(),
+        residual.rotation.contiguous(), bits, vpb, True,
+    )
+
+
 def _fused_decode_split_partials(
     tucker_k: TuckerGroupFactors,
     residual_k: ResidualPayload | None,
@@ -1274,31 +881,12 @@ def _fused_decode_split_partials(
     cos = cos.contiguous()
     sin = sin.contiguous()
 
-    has_residual_k = residual_k is not None and residual_k.bits > 0
-    if has_residual_k:
-        packed_k = residual_k.packed.contiguous()
-        scale_k = residual_k.scale.contiguous()
-        rotation_k = residual_k.rotation.contiguous()
-        bits_k = residual_k.bits
-        vpb_k = 1 if bits_k == 8 else 8 // bits_k
-    else:
-        packed_k = torch.empty(1, dtype=torch.uint8, device=device)
-        scale_k = torch.empty(1, dtype=torch.float32, device=device)
-        rotation_k = torch.empty(1, dtype=torch.float32, device=device)
-        bits_k, vpb_k = 8, 1
-
-    has_residual_v = residual_v is not None and residual_v.bits > 0
-    if has_residual_v:
-        packed_v = residual_v.packed.contiguous()
-        scale_v = residual_v.scale.contiguous()
-        rotation_v = residual_v.rotation.contiguous()
-        bits_v = residual_v.bits
-        vpb_v = 1 if bits_v == 8 else 8 // bits_v
-    else:
-        packed_v = torch.empty(1, dtype=torch.uint8, device=device)
-        scale_v = torch.empty(1, dtype=torch.float32, device=device)
-        rotation_v = torch.empty(1, dtype=torch.float32, device=device)
-        bits_v, vpb_v = 8, 1
+    packed_k, scale_k, rotation_k, bits_k, vpb_k, has_residual_k = _residual_or_placeholder(
+        residual_k, device
+    )
+    packed_v, scale_v, rotation_v, bits_v, vpb_v, has_residual_v = _residual_or_placeholder(
+        residual_v, device
+    )
 
     has_tail = tail_k is not None and tail_k.shape[1] > 0
     if has_tail:
@@ -1327,7 +915,7 @@ def _fused_decode_split_partials(
     # project's no-silent-fallback policy). Fixes the ported OutOfResources
     # launch failure at R3 (tucker2_partial_lowrank, q_cap=512) +
     # ctx_len=32768: BLOCK_RV_FULL (derived below from the fit's own
-    # token_rank_v, NOT capped by _BLOCK_RANK -- see LaunchConfig.
+    # token_rank_v, NOT capped by the rank-block cap -- see LaunchConfig.
     # block_rv_full's docstring) grows with q_cap and crossed the A100's
     # per-SM shared-memory ceiling only at that combination.
     _shape = launch_config.KernelShapeParams(

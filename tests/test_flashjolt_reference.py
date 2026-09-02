@@ -15,7 +15,7 @@ from a single dense softmax -- an exact algebraic identity in real
 arithmetic, so the residual is pure fp32 rounding-order noise, not a
 approximation.
 
-Run: .venv/bin/python -m pytest codebase/tests/test_flashjolt_reference.py -v
+Run: .venv/bin/python -m pytest tests/test_flashjolt_reference.py -v
 """
 
 from __future__ import annotations
@@ -51,11 +51,7 @@ from flashjolt.integration.pre_rope_capture import apply_rope_to_k
 from flashjolt.residuals._quant import pack, quant_range, unpack
 from flashjolt.residuals.jl_rotated import JLRotatedResidual
 
-# Every CUDA-gated test below shares one gate: they exercise the real Triton
-# kernel, so they skip on the Mac dev machine and run on orion.
-requires_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires CUDA/Triton; no GPU on this machine"
-)
+from conftest import requires_cuda
 
 
 # --------------------------------------------------------------------- helpers
@@ -278,17 +274,12 @@ def test_head_map_gqa_and_mha_conventions():
     # Mistral-7B-v0.3: 32 query heads / 8 kv heads.
     mistral = HeadMap(num_query_heads=32, num_kv_heads=8)
     assert mistral.group_size() == 4
-    assert mistral.kv_head_for_query(0) == 0
-    assert mistral.kv_head_for_query(3) == 0
-    assert mistral.kv_head_for_query(4) == 1
-    assert mistral.kv_head_for_query(31) == 7
     assert mistral.query_heads_for_kv(7) == [28, 29, 30, 31]
 
     # LLaMA-2-13B MHA: 40 query heads / 40 kv heads (degenerate n_rep=1).
     llama = HeadMap(num_query_heads=40, num_kv_heads=40)
     assert llama.group_size() == 1
-    for q in range(40):
-        assert llama.kv_head_for_query(q) == q
+    assert llama.query_heads_for_kv(17) == [17]
 
 
 # --------------------------------------------------------------- unpack_block
@@ -832,134 +823,6 @@ def test_real_mistral_kv_reconstruction_and_attention(real_mistral_kv):
     torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-5)
 
 
-# -------------------------------------------- HeadMap exhaustive inverse check
-
-
-@pytest.mark.parametrize(
-    "n_q,n_kv",
-    [
-        (32, 8),   # Mistral-7B-v0.3 GQA ratio 4:1
-        (40, 40),  # LLaMA-2-13B MHA, degenerate n_rep=1
-    ],
-)
-def test_head_map_query_heads_for_kv_is_exhaustive_inverse(n_q, n_kv):
-    """`query_heads_for_kv` and `kv_head_for_query` must be exact inverses for
-    EVERY kv head, and together must partition all `n_q` query heads with no
-    overlaps and no gaps. The existing spot-check test only exercised a
-    handful of query heads (0, 3, 4, 31 for GQA; a full sweep for MHA only);
-    a wrong partition among an untested kv head could pass every parity
-    check that only ever queries the same few heads.
-    """
-    hm = HeadMap(num_query_heads=n_q, num_kv_heads=n_kv)
-    hm.validate()
-    seen: set[int] = set()
-    for kv_head in range(n_kv):
-        q_heads = hm.query_heads_for_kv(kv_head)
-        assert len(q_heads) == hm.group_size()
-        for q in q_heads:
-            assert q not in seen, f"query head {q} assigned to more than one kv head"
-            seen.add(q)
-            assert hm.kv_head_for_query(q) == kv_head, (
-                f"query_heads_for_kv/kv_head_for_query are not inverses: "
-                f"q={q}, expected kv_head={kv_head}, got {hm.kv_head_for_query(q)}"
-            )
-    assert seen == set(range(n_q)), (
-        f"query_heads_for_kv does not partition all {n_q} query heads across "
-        f"{n_kv} kv heads: covered {sorted(seen)}"
-    )
-
-
-def _assert_consecutive_grouping(hm: HeadMap, n_q: int, n_kv: int) -> None:
-    """Spec-derived assertion of the documented consecutive-block GQA
-    convention (`HeadMap`'s docstring): kv_head 0 serves query heads
-    [0, n_rep), kv_head 1 serves [n_rep, 2*n_rep), etc. The expected mapping
-    is computed HERE, directly from n_q/n_kv arithmetic -- NEVER by calling
-    `kv_head_for_query`/`query_heads_for_kv` to derive it -- so this is an
-    INDEPENDENT oracle. The mutual-inverse/partition test above is not: it
-    only checks the two methods agree with EACH OTHER, so a mutation that
-    consistently relabels which kv head owns which contiguous block (e.g.
-    swapping two interior groups) passes it undetected, since both methods
-    would still be exact inverses of each other and still partition all
-    query heads -- just under the wrong labeling (Codex xhigh review,
-    2026-07-19; see the dedicated regression test below, which proves this
-    function catches exactly that mutation).
-    """
-    n_rep = n_q // n_kv
-    for q in range(n_q):
-        expected_kv = q // n_rep
-        assert hm.kv_head_for_query(q) == expected_kv, (
-            f"query head {q}: expected kv_head {expected_kv} (consecutive-block "
-            f"convention), got {hm.kv_head_for_query(q)}"
-        )
-    for kv in range(n_kv):
-        expected_q_heads = list(range(kv * n_rep, (kv + 1) * n_rep))
-        got_q_heads = hm.query_heads_for_kv(kv)
-        assert got_q_heads == expected_q_heads, (
-            f"kv head {kv}: expected contiguous interval {expected_q_heads}, "
-            f"got {got_q_heads}"
-        )
-
-
-@pytest.mark.parametrize(
-    "n_q,n_kv",
-    [
-        (32, 8),   # Mistral-7B-v0.3 GQA ratio 4:1
-        (40, 40),  # LLaMA-2-13B MHA, degenerate n_rep=1
-    ],
-)
-def test_head_map_consecutive_grouping_independent_oracle(n_q, n_kv):
-    hm = HeadMap(num_query_heads=n_q, num_kv_heads=n_kv)
-    hm.validate()
-    _assert_consecutive_grouping(hm, n_q, n_kv)
-
-
-def test_head_map_independent_oracle_catches_swapped_interior_groups(monkeypatch):
-    """Prove `_assert_consecutive_grouping` actually detects a wrong mapping
-    that the existing mutual-inverse/partition test does NOT: monkeypatch
-    `HeadMap` so kv groups 2 and 5 (both interior, mid-range groups of the
-    Mistral 32/8 GQA config) are consistently swapped in BOTH
-    `query_heads_for_kv` and `kv_head_for_query`. This preserves mutual
-    inverse-ness and the full partition of all 32 query heads -- so (a)
-    below, a replay of the OLD exhaustive-inverse test's logic, still
-    passes under the swap, exactly as the reviewer found. (b) shows the NEW
-    independent oracle catches it.
-    """
-    n_q, n_kv = 32, 8
-    n_rep = n_q // n_kv
-    swap = {2: 5, 5: 2}
-
-    def swapped_query_heads_for_kv(self, kv_head):
-        actual = swap.get(kv_head, kv_head)
-        start = actual * n_rep
-        return list(range(start, start + n_rep))
-
-    def swapped_kv_head_for_query(self, q_head):
-        raw_kv = q_head // n_rep
-        return swap.get(raw_kv, raw_kv)
-
-    monkeypatch.setattr(HeadMap, "query_heads_for_kv", swapped_query_heads_for_kv)
-    monkeypatch.setattr(HeadMap, "kv_head_for_query", swapped_kv_head_for_query)
-
-    hm = HeadMap(num_query_heads=n_q, num_kv_heads=n_kv)
-    hm.validate()
-
-    # (a) the OLD mutual-inverse/partition test's logic still passes under
-    #     the swap -- proving it is NOT an independent oracle.
-    seen: set[int] = set()
-    for kv_head in range(n_kv):
-        q_heads = hm.query_heads_for_kv(kv_head)
-        assert len(q_heads) == hm.group_size()
-        for q in q_heads:
-            assert q not in seen
-            seen.add(q)
-            assert hm.kv_head_for_query(q) == kv_head
-    assert seen == set(range(n_q))
-
-    # (b) the NEW independent oracle DOES catch it.
-    with pytest.raises(AssertionError):
-        _assert_consecutive_grouping(hm, n_q, n_kv)
-
-
 # ---------------------------------------- AttentionInputs.validate() contract
 
 
@@ -1390,13 +1253,13 @@ def test_attention_on_factors_3d_per_head_mask_matches_dense(n_q, n_kv, head_dim
     torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-5)
 
 
-# ------------------------------------------------------- FlashJoLT Step 3
-# Triton reconstruction kernel (flashjolt/kernels/kernel.py). Parity
-# target: reference.reconstruct_dense. This machine has no CUDA/Triton, so
-# the CUDA-gated tests below skip here and run on orion (see kernel.py's
-# module docstring / A100 runbook). What runs and passes HERE: the module
-# imports cleanly without Triton, and the CPU-fallback dispatch path is
-# exercised end to end.
+# ------------------------------------------------- kernel.py test helpers
+# Shared CPU<->CUDA transfer helpers and comparison tolerances for the
+# `flashjolt/kernels/kernel.py` fused decode-attention kernel tests further
+# below (Step 5). This machine has no CUDA/Triton, so the CUDA-gated tests
+# skip here and run on orion (see kernel.py's module docstring / A100
+# runbook). What runs and passes HERE: the module imports cleanly without
+# Triton.
 
 
 def _tucker_to_device(tucker: TuckerGroupFactors, device: str) -> TuckerGroupFactors:
@@ -1619,676 +1482,6 @@ def test_kernel_module_imports_cleanly_without_triton():
     assert kernel_mod.TRITON_AVAILABLE is expected
 
 
-def test_kernel_reconstruct_dense_cpu_is_reference_reconstruct_dense():
-    """`reconstruct_dense_cpu` must be the actual production
-    `reference.reconstruct_dense` function (re-exported, not reimplemented)
-    -- if this ever drifted to a separate copy, the two could silently
-    diverge.
-    """
-
-    assert kernel.reconstruct_dense_cpu is ref.reconstruct_dense
-
-
-def test_kernel_dispatch_matches_cpu_reference_on_this_machine():
-    """No CUDA/Triton on this machine -- `kernel.reconstruct_dense`'s
-    dispatcher must report backend="cpu" and match `reference.reconstruct_dense`
-    bit-exact (same underlying function, called through the dispatcher).
-    """
-
-    n_layers, n_kv, T, head_dim = 2, 2, 20, 8
-    r_t, r_d = 3, 4
-    g = torch.Generator().manual_seed(60)
-    X = torch.randn(n_layers, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    approx = Tucker2Partial().fit(X, (n_layers, n_kv, r_t, r_d))
-    tucker = canonicalize_tucker_factors(approx.core, approx.factors[2], approx.factors[3])
-
-    assert kernel.select_backend(tucker.core.device) == "cpu"
-    got = kernel.reconstruct_dense(tucker, None, slot=0)
-    expected = reconstruct_dense(tucker, None, slot=0)
-    assert torch.equal(got, expected)
-
-
-# --------------------------------------------------------------- CUDA-gated
-# Exercise the actual Triton kernel. Skip on this machine (no CUDA/Triton),
-# run on orion.
-
-
-@requires_cuda
-@pytest.mark.parametrize("bits", [0, 2, 4, 8])
-def test_triton_kernel_reconstruct_dense_matches_cpu_reference(bits):
-    """Parity between the Triton kernel and `reference.reconstruct_dense`
-    (the normative oracle) across every supported bit width, including
-    bits=0 (residual skipped entirely). Deliberately ragged/non-power-of-two
-    T and head_dim, a NONZERO group slot, and T=150 > the kernel's fixed
-    BLOCK_T=64 so this exercises multiple program launches along the token
-    axis, not just a single in-block reconstruction (a program_id-ignoring
-    kernel bug would only show up once T exceeds one block -- see the task
-    spec's oracle-with-all-small-vectors caveat).
-    """
-
-    n_layers, n_kv, T, head_dim = 3, 2, 150, 47
-    r_t, r_d = 5, 7
-    slot = 2  # nonzero group slot: last of 3 layers
-    g = torch.Generator().manual_seed(50)
-    X = torch.randn(n_layers, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    approx = Tucker2Partial().fit(X, (n_layers, n_kv, r_t, r_d))
-    tucker = canonicalize_tucker_factors(approx.core, approx.factors[2], approx.factors[3])
-    X_recon = approx.reconstruct()
-
-    if bits == 0:
-        residual = None
-    else:
-        E = X[slot] - X_recon[slot]
-        enc = JLRotatedResidual(bits=bits, seed=slot)
-        encoded = enc.encode(E)
-        residual = _payload_from_encoded(encoded, enc, tuple(E.shape))
-
-    expected = reconstruct_dense(tucker, residual, slot)  # CPU reference oracle
-
-    tucker_cuda = _tucker_to_device(tucker, "cuda")
-    residual_cuda = _residual_to_device(residual, "cuda")
-    assert kernel.select_backend(tucker_cuda.core.device) == "triton"
-
-    got = kernel.reconstruct_dense(tucker_cuda, residual_cuda, slot).cpu()
-    # Per-element mixed absolute/relative bound, not a global-max tolerance
-    # (a totally wrong SMALL element could hide behind an unrelated large
-    # element inflating a global bound -- see _assert_close_per_element's
-    # docstring) and not rtol=2e-2 (banned in this project as a correctness
-    # gate -- see CLAUDE.md). ulp_mult=48 measured on orion for this exact
-    # scenario family (see _assert_close_per_element's docstring for the
-    # measurement).
-    _assert_close_per_element(
-        got, expected, ulp_mult=48,
-        label=f"reconstruct_dense triton vs reference (bits={bits} slot={slot})",
-    )
-
-
-@requires_cuda
-def test_triton_kernel_asymmetric_kv_ranks_and_bits():
-    """K and V get independently-chosen ranks AND bit widths, exercised
-    through the SAME kernel entry point with two separate calls (the
-    contract's per-side design, see layout.py) -- confirms neither call
-    secretly shares state with the other, and that different bit widths on
-    each side both decode correctly through the shared `_decode_lane`
-    device function.
-    """
-
-    group, _X_k, _X_v, expected_k, expected_v = _build_group(
-        n_layers=2, n_kv=3, T=90, head_dim=37,
-        r_t_k=4, r_d_k=9, r_t_v=11, r_d_v=5,
-        bits_k=2, bits_v=8, seed=51,
-    )
-    slot = 1  # nonzero slot
-    assert group.tucker_k.token_rank == 4 and group.tucker_k.feature_rank == 9
-    assert group.tucker_v.token_rank == 11 and group.tucker_v.feature_rank == 5
-
-    tucker_k_cuda = _tucker_to_device(group.tucker_k, "cuda")
-    tucker_v_cuda = _tucker_to_device(group.tucker_v, "cuda")
-    residual_k_cuda = _residual_to_device(group.residual_k[slot], "cuda")
-    residual_v_cuda = _residual_to_device(group.residual_v[slot], "cuda")
-
-    got_k = kernel.reconstruct_dense(tucker_k_cuda, residual_k_cuda, slot).cpu()
-    got_v = kernel.reconstruct_dense(tucker_v_cuda, residual_v_cuda, slot).cpu()
-
-    # jolt_library port: expected_k/v are _build_group's independent fp32
-    # oracle; got_k/v reconstruct from group.tucker_k/v, bf16 storage in
-    # this library (see kernels/layout.py's module docstring) -- same
-    # bf16-storage tolerance swap as the CPU-run tests above (this test
-    # itself is @requires_cuda and skips on this machine, fixed here for
-    # correctness on an actual GPU run).
-    _assert_close_bf16_reconstruction(got_k, expected_k[slot], label="asymmetric K triton vs reference")
-    _assert_close_bf16_reconstruction(got_v, expected_v[slot], label="asymmetric V triton vs reference")
-
-
-# ------------------------------------------------------------------- FlashJoLT Step 4
-# In-kernel RoPE, attention dtype conversion, dense decode tail plumbing
-# (flashjolt/kernels/kernel.py). Parity targets: `reference.
-# reconstruct_dense_k_post_rope` for the RoPE path, `apply_rope_to_k` for
-# RoPE correctness itself. CUDA-gated tests skip on this machine (no
-# CUDA/Triton) and run on orion. What runs and passes HERE: the CPU
-# fallback/dispatch path for every new function, exercised end to end.
-
-
-def test_kernel_reconstruct_dense_k_post_rope_cpu_is_reference():
-    """`reconstruct_dense_k_post_rope_cpu` must be the actual production
-    `reference.reconstruct_dense_k_post_rope` function (re-exported, not
-    reimplemented) -- mirrors the equivalent Step 3 check for
-    `reconstruct_dense_cpu`.
-    """
-
-    assert kernel.reconstruct_dense_k_post_rope_cpu is ref.reconstruct_dense_k_post_rope
-
-
-def test_kernel_reconstruct_dense_k_post_rope_dispatch_matches_cpu_reference_on_this_machine():
-    """No CUDA/Triton on this machine -- the dispatcher must report
-    backend="cpu" and match `reference.reconstruct_dense_k_post_rope`
-    bit-exact.
-    """
-
-    n_layers, n_kv, T, head_dim = 2, 2, 30, 8
-    r_t, r_d = 3, 4
-    g = torch.Generator().manual_seed(61)
-    X = torch.randn(n_layers, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    approx = Tucker2Partial().fit(X, (n_layers, n_kv, r_t, r_d))
-    tucker = canonicalize_tucker_factors(approx.core, approx.factors[2], approx.factors[3])
-    cos, sin = _rotary_table(T, head_dim)
-
-    assert kernel.select_backend(tucker.core.device) == "cpu"
-    got = kernel.reconstruct_dense_k_post_rope(tucker, None, slot=0, cos=cos, sin=sin)
-    expected = reconstruct_dense_k_post_rope(tucker, None, slot=0, cos=cos, sin=sin)
-    assert torch.equal(got, expected)
-
-
-def test_kernel_reconstruct_dense_out_dtype_cast_on_this_machine():
-    """`out_dtype` casts the FINISHED fp32 result, exactly like plain
-    `.to(dtype)` applied to the fp32 oracle -- exercised on the CPU dispatch
-    path (works without CUDA) for both plain reconstruction and the RoPE'd K
-    path. Checked bit-exact (not a loose tolerance): fp32->fp16 downcast is a
-    deterministic IEEE round-to-nearest operation, so the kernel's result
-    must equal `fp32_result.to(torch.float16)` exactly.
-    """
-
-    n_layers, n_kv, T, head_dim = 1, 2, 20, 8
-    r_t, r_d = 3, 4
-    g = torch.Generator().manual_seed(62)
-    X = torch.randn(n_layers, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    approx = Tucker2Partial().fit(X, (n_layers, n_kv, r_t, r_d))
-    tucker = canonicalize_tucker_factors(approx.core, approx.factors[2], approx.factors[3])
-    cos, sin = _rotary_table(T, head_dim)
-
-    fp32 = kernel.reconstruct_dense(tucker, None, slot=0)
-    fp16 = kernel.reconstruct_dense(tucker, None, slot=0, out_dtype=torch.float16)
-    assert fp16.dtype == torch.float16
-    assert torch.equal(fp16, fp32.to(torch.float16))
-
-    k_fp32 = kernel.reconstruct_dense_k_post_rope(tucker, None, slot=0, cos=cos, sin=sin)
-    k_fp16 = kernel.reconstruct_dense_k_post_rope(tucker, None, slot=0, cos=cos, sin=sin, out_dtype=torch.float16)
-    assert k_fp16.dtype == torch.float16
-    assert torch.equal(k_fp16, k_fp32.to(torch.float16))
-
-
-def test_kernel_dense_tail_helpers_match_manual_concat_on_this_machine():
-    """`reconstruct_dense_k_post_rope_with_tail` / `_v_with_tail` dispatch
-    through `select_backend` exactly like the plain reconstruction functions
-    -- exercised here on the CPU path (no CUDA needed): a nonempty tail must
-    equal a manual `torch.cat`, and a zero-length tail must equal omitting
-    the tail entirely (matching `reference.py::attention_on_factors`'s
-    tail-handling convention).
-    """
-
-    n_kv, T, T_tail, head_dim = 2, 22, 5, 8
-    r_t, r_d = 3, 4
-    slot = 0
-    g = torch.Generator().manual_seed(74)
-    X_k = torch.randn(1, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    X_v = torch.randn(1, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    approx_k = Tucker2Partial().fit(X_k, (1, n_kv, r_t, r_d))
-    approx_v = Tucker2Partial().fit(X_v, (1, n_kv, r_t, r_d))
-    tucker_k = canonicalize_tucker_factors(approx_k.core, approx_k.factors[2], approx_k.factors[3])
-    tucker_v = canonicalize_tucker_factors(approx_v.core, approx_v.factors[2], approx_v.factors[3])
-    cos, sin = _rotary_table(T, head_dim)
-
-    tail_k = torch.randn(n_kv, T_tail, head_dim, generator=g, dtype=torch.float32)  # already post-RoPE
-    tail_v = torch.randn(n_kv, T_tail, head_dim, generator=g, dtype=torch.float32)
-
-    got_k = kernel.reconstruct_dense_k_post_rope_with_tail(tucker_k, None, slot, cos, sin, tail_k=tail_k)
-    expected_prefill_k = kernel.reconstruct_dense_k_post_rope(tucker_k, None, slot, cos, sin)
-    assert torch.equal(got_k, torch.cat([expected_prefill_k, tail_k], dim=1))
-
-    got_v = kernel.reconstruct_dense_v_with_tail(tucker_v, None, slot, tail_v=tail_v)
-    expected_prefill_v = kernel.reconstruct_dense(tucker_v, None, slot)
-    assert torch.equal(got_v, torch.cat([expected_prefill_v, tail_v], dim=1))
-
-    # Zero-length tail == no tail (both K and V).
-    zero_tail_k = torch.empty(n_kv, 0, head_dim, dtype=torch.float32)
-    zero_tail_v = torch.empty(n_kv, 0, head_dim, dtype=torch.float32)
-    out_none_k = kernel.reconstruct_dense_k_post_rope_with_tail(tucker_k, None, slot, cos, sin)
-    out_zero_k = kernel.reconstruct_dense_k_post_rope_with_tail(tucker_k, None, slot, cos, sin, tail_k=zero_tail_k)
-    assert torch.equal(out_none_k, out_zero_k)
-    out_none_v = kernel.reconstruct_dense_v_with_tail(tucker_v, None, slot)
-    out_zero_v = kernel.reconstruct_dense_v_with_tail(tucker_v, None, slot, tail_v=zero_tail_v)
-    assert torch.equal(out_none_v, out_zero_v)
-
-
-# --------------------------------------------------------------- CUDA-gated (Step 4)
-# Exercise the actual Triton RoPE kernel and dense-tail plumbing. Skip on
-# this machine (no CUDA/Triton), run on orion.
-
-
-@requires_cuda
-@pytest.mark.parametrize("bits", [0, 2, 4, 8])
-def test_triton_rope_k_post_rope_matches_cpu_reference(bits):
-    """Parity between the Triton RoPE-fused K reconstruction
-    (`kernel.reconstruct_dense_k_post_rope`) and
-    `reference.reconstruct_dense_k_post_rope` (the normative oracle) across
-    every supported bit width, including bits=0 (residual skipped
-    entirely). T=150 > BLOCK_T=64 exercises multiple program launches along
-    the token axis for BOTH the reconstruction kernel and the new RoPE
-    kernel -- a program_id-ignoring bug would only show up past one block
-    (see kernel.py's Step 3 docstring, which already caught exactly this
-    class of bug once).
-    """
-
-    n_layers, n_kv, T, head_dim = 3, 2, 150, 48  # even head_dim, required for RoPE
-    r_t, r_d = 5, 7
-    slot = 2  # nonzero group slot: last of 3 layers
-    g = torch.Generator().manual_seed(70)
-    X = torch.randn(n_layers, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    approx = Tucker2Partial().fit(X, (n_layers, n_kv, r_t, r_d))
-    tucker = canonicalize_tucker_factors(approx.core, approx.factors[2], approx.factors[3])
-    X_recon = approx.reconstruct()
-    cos, sin = _rotary_table(T, head_dim)
-
-    if bits == 0:
-        residual = None
-    else:
-        E = X[slot] - X_recon[slot]
-        enc = JLRotatedResidual(bits=bits, seed=slot)
-        encoded = enc.encode(E)
-        residual = _payload_from_encoded(encoded, enc, tuple(E.shape))
-
-    expected = reconstruct_dense_k_post_rope(tucker, residual, slot, cos, sin)  # CPU reference oracle
-
-    tucker_cuda = _tucker_to_device(tucker, "cuda")
-    residual_cuda = _residual_to_device(residual, "cuda")
-    cos_cuda, sin_cuda = cos.to("cuda"), sin.to("cuda")
-    assert kernel.select_backend(tucker_cuda.core.device) == "triton"
-
-    got = kernel.reconstruct_dense_k_post_rope(tucker_cuda, residual_cuda, slot, cos_cuda, sin_cuda).cpu()
-    # Per-element mixed absolute/relative bound (see
-    # _assert_close_per_element's docstring for why, not a global-max
-    # tolerance) and not rtol=2e-2 (banned in this project as a correctness
-    # gate -- see CLAUDE.md). ulp_mult=64 measured on orion for this exact
-    # RoPE-chained scenario family: the measured max per-element abs diff
-    # was no larger than the plain-reconstruction case (~10 eps), but
-    # ulp_mult is kept higher than reconstruction's 48 for extra headroom on
-    # the longer op chain (two more elementwise multiplies and one add per
-    # output element beyond reconstruction).
-    _assert_close_per_element(
-        got, expected, ulp_mult=64,
-        label=f"reconstruct_dense_k_post_rope triton vs reference (bits={bits} slot={slot})",
-    )
-
-
-@requires_cuda
-def test_triton_v_reconstruction_is_never_rotated():
-    """V must be byte-for-byte unrotated: `kernel.reconstruct_dense`'s V
-    output must match the CPU reference V reconstruction (which also never
-    rotates) within the standard Step 3 reconstruction tolerance, AND must
-    NOT match a deliberately-rotated version of that same V -- proving this
-    test would actually fail if RoPE were mistakenly applied to V.
-    """
-
-    n_layers, n_kv, T, head_dim = 2, 2, 90, 16
-    r_t, r_d = 4, 5
-    slot = 1
-    g = torch.Generator().manual_seed(71)
-    X = torch.randn(n_layers, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    approx = Tucker2Partial().fit(X, (n_layers, n_kv, r_t, r_d))
-    tucker = canonicalize_tucker_factors(approx.core, approx.factors[2], approx.factors[3])
-    X_recon = approx.reconstruct()
-    cos, sin = _rotary_table(T, head_dim)
-
-    bits = 4
-    E = X[slot] - X_recon[slot]
-    enc = JLRotatedResidual(bits=bits, seed=slot)
-    encoded = enc.encode(E)
-    residual = _payload_from_encoded(encoded, enc, tuple(E.shape))
-
-    expected_v = reconstruct_dense(tucker, residual, slot)  # CPU reference, never rotates V
-
-    tucker_cuda = _tucker_to_device(tucker, "cuda")
-    residual_cuda = _residual_to_device(residual, "cuda")
-    got_v = kernel.reconstruct_dense(tucker_cuda, residual_cuda, slot).cpu()
-
-    _assert_close_per_element(got_v, expected_v, ulp_mult=48, label="V-never-rotated triton vs reference")
-
-    # Discriminator: prove a "V accidentally rotated" bug would be caught.
-    # Build what V would look like if RoPE were (wrongly) applied to it, via
-    # the SAME production apply_rope_to_k used for K, and confirm it is
-    # materially different from the correct (unrotated) V -- otherwise the
-    # check above would be vacuous.
-    wrongly_rotated_v = apply_rope_to_k(
-        expected_v.unsqueeze(0), cos.unsqueeze(0), sin.unsqueeze(0), unsqueeze_dim=1
-    ).squeeze(0)
-    rotation_effect = (wrongly_rotated_v - expected_v).abs().max().item()
-    assert rotation_effect > 1e-2, (
-        "rotation had no material effect on V in this test's data -- the "
-        "discriminator below would be vacuous"
-    )
-    assert (got_v - wrongly_rotated_v).abs().max().item() > 1e-2, (
-        "kernel V output matches the WRONGLY-rotated V -- RoPE is being "
-        "applied to V somewhere, which must never happen"
-    )
-
-
-@requires_cuda
-def test_triton_dense_tail_is_not_rotated_twice():
-    """The dense decode tail K is ALREADY POST-RoPE and must be passed
-    through completely untouched by `reconstruct_dense_k_post_rope_with_tail`
-    -- proven two ways: (a) the returned tail segment is BYTE-EXACT identical
-    to the input tail_k (no computation touched it at all), and (b) a
-    deliberately double-rotated version of that same tail_k is constructed
-    and shown to differ materially, so (a)'s byte-exact check is not
-    vacuous -- it would fail loudly if a bug re-ran RoPE over the
-    already-rotated tail.
-    """
-
-    n_kv, T, T_tail, head_dim = 2, 70, 12, 16  # T=70 > BLOCK_T=64
-    r_t, r_d = 5, 6
-    slot = 0
-    g = torch.Generator().manual_seed(72)
-    X = torch.randn(1, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    approx = Tucker2Partial().fit(X, (1, n_kv, r_t, r_d))
-    tucker = canonicalize_tucker_factors(approx.core, approx.factors[2], approx.factors[3])
-    cos, sin = _rotary_table(T, head_dim)
-
-    tail_k = torch.randn(n_kv, T_tail, head_dim, generator=g, dtype=torch.float32)  # already post-RoPE
-
-    tucker_cuda = _tucker_to_device(tucker, "cuda")
-    cos_cuda, sin_cuda = cos.to("cuda"), sin.to("cuda")
-    tail_k_cuda = tail_k.to("cuda")
-
-    got = kernel.reconstruct_dense_k_post_rope_with_tail(
-        tucker_cuda, None, slot, cos_cuda, sin_cuda, tail_k=tail_k_cuda
-    ).cpu()
-    assert got.shape == (n_kv, T + T_tail, head_dim)
-    got_prefill, got_tail = got[:, :T], got[:, T:]
-    assert torch.equal(got_tail, tail_k), (
-        "the dense decode tail must be passed through byte-exact -- any "
-        "floating-point computation touching it (including a second RoPE "
-        "application) would break this"
-    )
-
-    # Discriminator: a plausible rotary table over T_tail positions, applied
-    # to the same tail_k, must differ materially from tail_k itself --
-    # otherwise "byte-exact match to tail_k" would trivially pass even under
-    # a bug that silently re-rotates the tail.
-    tail_cos, tail_sin = _rotary_table(T_tail, head_dim)
-    double_rotated_tail = apply_rope_to_k(
-        tail_k.unsqueeze(0), tail_cos.unsqueeze(0), tail_sin.unsqueeze(0), unsqueeze_dim=1
-    ).squeeze(0)
-    rotation_effect = (double_rotated_tail - tail_k).abs().max().item()
-    assert rotation_effect > 1e-2, "rotation had no material effect -- discriminator would be vacuous"
-    assert not torch.equal(got_tail, double_rotated_tail), (
-        "kernel tail output matches a rotated version of tail_k -- the tail "
-        "is being rotated somewhere, which must never happen"
-    )
-
-    # The prefill portion must match the plain (no-tail) RoPE'd
-    # reconstruction exactly -- the tail's presence must not perturb it.
-    expected_prefill = kernel.reconstruct_dense_k_post_rope(tucker_cuda, None, slot, cos_cuda, sin_cuda).cpu()
-    assert torch.equal(got_prefill, expected_prefill)
-
-
-@requires_cuda
-def test_triton_zero_length_tail_equals_no_tail():
-    """A zero-length tail (T_tail == 0) must produce bit-exact identical
-    output to tail=None, for both K and V -- matching
-    `reference.py::attention_on_factors`'s tail-handling convention, on the
-    actual Triton path (mirrors the CPU-path check above).
-    """
-
-    n_kv, T, head_dim = 2, 50, 16
-    r_t, r_d = 4, 5
-    slot = 0
-    g = torch.Generator().manual_seed(73)
-    X_k = torch.randn(1, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    X_v = torch.randn(1, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    approx_k = Tucker2Partial().fit(X_k, (1, n_kv, r_t, r_d))
-    approx_v = Tucker2Partial().fit(X_v, (1, n_kv, r_t, r_d))
-    tucker_k = canonicalize_tucker_factors(approx_k.core, approx_k.factors[2], approx_k.factors[3])
-    tucker_v = canonicalize_tucker_factors(approx_v.core, approx_v.factors[2], approx_v.factors[3])
-    cos, sin = _rotary_table(T, head_dim)
-
-    tucker_k_cuda = _tucker_to_device(tucker_k, "cuda")
-    tucker_v_cuda = _tucker_to_device(tucker_v, "cuda")
-    cos_cuda, sin_cuda = cos.to("cuda"), sin.to("cuda")
-
-    zero_tail_k = torch.empty(n_kv, 0, head_dim, dtype=torch.float32, device="cuda")
-    zero_tail_v = torch.empty(n_kv, 0, head_dim, dtype=torch.float32, device="cuda")
-
-    out_none_k = kernel.reconstruct_dense_k_post_rope_with_tail(tucker_k_cuda, None, slot, cos_cuda, sin_cuda)
-    out_zero_k = kernel.reconstruct_dense_k_post_rope_with_tail(
-        tucker_k_cuda, None, slot, cos_cuda, sin_cuda, tail_k=zero_tail_k
-    )
-    assert torch.equal(out_none_k, out_zero_k)
-
-    out_none_v = kernel.reconstruct_dense_v_with_tail(tucker_v_cuda, None, slot)
-    out_zero_v = kernel.reconstruct_dense_v_with_tail(tucker_v_cuda, None, slot, tail_v=zero_tail_v)
-    assert torch.equal(out_none_v, out_zero_v)
-
-
-# ------------------------------------------------------------- coverage gaps
-# Four gaps identified by an external review (Codex xhigh) alongside bug 1
-# (masked-lane decode) and bug 2 (the global-max tolerance): none of the
-# existing CUDA-gated tests used a dimension below the kernel's 16-lane
-# floor, exercised bits=0 via a genuine (non-None) ResidualPayload, crossed
-# a power-of-two rank boundary, or proved the dispatcher actually ran the
-# Triton kernel rather than silently falling back to the CPU oracle.
-
-
-@requires_cuda
-@pytest.mark.parametrize("bits", [2, 4, 8])
-def test_triton_kernel_head_dim_below_16_lane_floor(bits):
-    """Every reconstruction test elsewhere in this file uses head_dim=47,
-    37, or 16 -- all >= BLOCK_D's floor of 16 (`BLOCK_D = max(16,
-    next_power_of_2(head_dim))`, kernel.py's `reconstruct_dense_triton`) --
-    so the masked/padded lanes at the tail of BLOCK_D (`d_offsets >=
-    head_dim`) were never actually exercised: BLOCK_D is exactly 16
-    whenever head_dim <= 16, so head_dim < 16 is the only way to get
-    padding WITHIN BLOCK_D itself (as opposed to head_dim exceeding a
-    16-multiple, which the existing head_dim=47/37 tests do cover for a
-    different reason). This is exactly bug 1's masked-lane path
-    (`_decode_lane` returning a nonzero code for a masked/padded lane, then
-    getting scaled and hitting `tl.dot` before any mask zeroes it out) --
-    head_dim=7 with bits in {2, 4, 8} exercises it end to end through the
-    real kernel, not the isolated reproducer below.
-    """
-
-    n_layers, n_kv, T, head_dim = 2, 2, 40, 7  # head_dim=7 < BLOCK_D's 16-lane floor
-    r_t, r_d = 2, 3
-    slot = 1
-    g = torch.Generator().manual_seed(83)
-    X = torch.randn(n_layers, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    approx = Tucker2Partial().fit(X, (n_layers, n_kv, r_t, r_d))
-    tucker = canonicalize_tucker_factors(approx.core, approx.factors[2], approx.factors[3])
-    X_recon = approx.reconstruct()
-
-    E = X[slot] - X_recon[slot]
-    enc = JLRotatedResidual(bits=bits, seed=slot)
-    encoded = enc.encode(E)
-    residual = _payload_from_encoded(encoded, enc, tuple(E.shape))
-    expected = reconstruct_dense(tucker, residual, slot)
-
-    tucker_cuda = _tucker_to_device(tucker, "cuda")
-    residual_cuda = _residual_to_device(residual, "cuda")
-    got = kernel.reconstruct_dense(tucker_cuda, residual_cuda, slot).cpu()
-
-    assert not torch.isnan(got).any(), f"bits={bits}: NaN in output -- masked-lane decode bug regressed"
-    _assert_close_per_element(got, expected, ulp_mult=48, label=f"head_dim=7 below-16-floor (bits={bits})")
-
-
-@requires_cuda
-@pytest.mark.parametrize("bits,packed_byte,scale_val", [(4, 143, 2.0**125), (2, 11, 2.0**127)])
-def test_triton_kernel_masked_lane_overflow_regression(bits, packed_byte, scale_val):
-    """Regression test for bug 1 (external review, reproduced on the A100):
-    a masked/padded lane used to decode to a nonzero code (-8 at bits=4, -2
-    at bits=2 -- see `_decode_lane`'s MASKED-LANE CONTRACT docstring in
-    triton_unpack.py) which, scaled by a large enough per-token scale,
-    overflowed to +-inf; `inf * 0` (the corresponding zero-masked
-    rotation-matrix row) then produced NaN in the residual `tl.dot`, even
-    though the padded rotation row should have contributed exactly zero.
-    This is the external reviewer's exact counterexample: T=1, n_kv=1,
-    head_dim=2, token_rank=feature_rank=1 (an all-zero Tucker core/factors,
-    so the residual IS the entire output), num_slots=2, slot=1. BEFORE the
-    fix this produced `[[[nan, nan]]]` on orion; AFTER the fix it matches
-    the reference bit-exact (confirmed manually on orion during this fix,
-    see the task's VERIFY section) -- checked here with `torch.equal`, not
-    a tolerance, since this is a from-scratch reconstruction (all inputs
-    other than the residual are exactly zero) with no accumulated rounding
-    to allow for.
-    """
-
-    T, n_kv, head_dim = 1, 1, 2
-    token_rank, feature_rank = 1, 1
-    num_slots, slot = 2, 1
-
-    core = torch.zeros(num_slots, n_kv, token_rank, feature_rank, dtype=torch.float32)
-    token_factor = torch.zeros(T, token_rank, dtype=torch.float32)
-    feature_factor = torch.zeros(head_dim, feature_rank, dtype=torch.float32)
-    tucker = TuckerGroupFactors(core=core, token_factor=token_factor, feature_factor=feature_factor)
-
-    packed = torch.tensor([packed_byte], dtype=torch.uint8)
-    scale = torch.tensor([[scale_val]], dtype=torch.float32)  # (n_kv, T)
-    rotation = torch.eye(head_dim, dtype=torch.float32)
-    numel = n_kv * T * head_dim
-    residual = ResidualPayload(
-        packed=packed, scale=scale, bits=bits, numel=numel,
-        rotation=rotation, orig_shape=(n_kv, T, head_dim),
-    )
-    residual.validate()
-
-    expected = reconstruct_dense(tucker, residual, slot)
-
-    tucker_cuda = _tucker_to_device(tucker, "cuda")
-    residual_cuda = _residual_to_device(residual, "cuda")
-    got = kernel.reconstruct_dense(tucker_cuda, residual_cuda, slot).cpu()
-
-    assert not torch.isnan(got).any(), (
-        f"bits={bits}: masked-lane decode regressed -- output contains NaN "
-        f"(got={got.tolist()}, expected={expected.tolist()})"
-    )
-    assert torch.equal(got, expected), f"bits={bits}: triton={got.tolist()} != reference={expected.tolist()}"
-
-
-@requires_cuda
-def test_triton_kernel_bits0_via_explicit_empty_residual_payload():
-    """Every bits=0 case elsewhere in this file passes `residual=None`
-    outright -- never a genuine `ResidualPayload` instance that itself
-    carries `bits=0` with empty `packed`/`scale` tensors (the sentinel
-    documented in `layout.py`'s `ResidualPayload` docstring). Prove the
-    kernel's `has_residual = residual is not None and residual.bits > 0`
-    check (`kernel.py::reconstruct_dense_triton`) correctly treats THIS
-    case identically to `residual=None`, not just the `None` case a
-    production caller might never actually construct this way.
-    """
-
-    n_layers, n_kv, T, head_dim = 2, 2, 20, 8
-    r_t, r_d = 3, 4
-    g = torch.Generator().manual_seed(81)
-    X = torch.randn(n_layers, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    approx = Tucker2Partial().fit(X, (n_layers, n_kv, r_t, r_d))
-    tucker = canonicalize_tucker_factors(approx.core, approx.factors[2], approx.factors[3])
-    expected = reconstruct_dense(tucker, None, slot=0)
-
-    empty_residual = ResidualPayload(
-        packed=torch.empty(0, dtype=torch.uint8),
-        scale=torch.empty(0, dtype=torch.float32),
-        bits=0,
-        numel=n_kv * T * head_dim,
-        rotation=torch.eye(head_dim, dtype=torch.float32),
-        orig_shape=(n_kv, T, head_dim),
-    )
-    empty_residual.validate()
-
-    tucker_cuda = _tucker_to_device(tucker, "cuda")
-    residual_cuda = _residual_to_device(empty_residual, "cuda")
-    got_via_none = kernel.reconstruct_dense(tucker_cuda, None, slot=0).cpu()
-    got_via_payload = kernel.reconstruct_dense(tucker_cuda, residual_cuda, slot=0).cpu()
-
-    assert torch.equal(got_via_none, got_via_payload), (
-        "bits=0 via an explicit ResidualPayload must be byte-exact identical "
-        "to residual=None -- both mean 'no residual term'"
-    )
-    _assert_close_per_element(got_via_payload, expected, ulp_mult=48, label="bits=0 explicit payload vs reference")
-
-
-@requires_cuda
-def test_triton_kernel_rank_crossing_power_of_two_boundary():
-    """Every rank tested elsewhere in this file is <= 16 (e.g. r_t/r_d in
-    {2..11}), so `BLOCK_R`/`BLOCK_F` (`max(16, next_power_of_2(rank))`, see
-    `kernel.py::reconstruct_dense_triton`) were always exactly 16 -- no test
-    so far exercised a BLOCK_R/BLOCK_F larger than that floor.
-    token_rank=17, feature_rank=19 both cross the power-of-two transition
-    (`next_power_of_2(17) == next_power_of_2(19) == 32`), giving
-    BLOCK_R=BLOCK_F=32 here -- more padding lanes in the rank/feature
-    dimensions than any other test in this file, exercising Stage 1/2's
-    zero-masked `tl.dot` loads at a different block size than the rest of
-    the suite.
-    """
-
-    n_layers, n_kv, T, head_dim = 2, 2, 60, 24
-    r_t, r_d = 17, 19
-    slot = 1
-    g = torch.Generator().manual_seed(82)
-    X = torch.randn(n_layers, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    approx = Tucker2Partial().fit(X, (n_layers, n_kv, r_t, r_d))
-    tucker = canonicalize_tucker_factors(approx.core, approx.factors[2], approx.factors[3])
-    X_recon = approx.reconstruct()
-
-    bits = 4
-    E = X[slot] - X_recon[slot]
-    enc = JLRotatedResidual(bits=bits, seed=slot)
-    encoded = enc.encode(E)
-    residual = _payload_from_encoded(encoded, enc, tuple(E.shape))
-    expected = reconstruct_dense(tucker, residual, slot)
-
-    tucker_cuda = _tucker_to_device(tucker, "cuda")
-    residual_cuda = _residual_to_device(residual, "cuda")
-    got = kernel.reconstruct_dense(tucker_cuda, residual_cuda, slot).cpu()
-
-    _assert_close_per_element(
-        got, expected, ulp_mult=48, label="rank=17/19 (crosses power-of-two block boundary)"
-    )
-
-
-@requires_cuda
-def test_triton_dispatcher_actually_runs_triton_not_silently_cpu(monkeypatch):
-    """Every CUDA-gated test above calls `kernel.reconstruct_dense` (the
-    dispatcher) and compares its output against the CPU reference -- but
-    the CPU reference IS the numeric oracle those tests use, so a BROKEN
-    dispatcher that silently called `reconstruct_dense_cpu` instead of the
-    Triton kernel (e.g. `select_backend` always returning "cpu", or the
-    "triton" branch quietly delegating to the CPU path) would still pass
-    every one of them. Prove the dispatcher actually selects and runs the
-    Triton kernel: (a) `select_backend` reports "triton" for a CUDA tensor,
-    (b) `reconstruct_dense_cpu` is monkeypatched to explode, so the
-    dispatcher call below can only succeed if it never reaches the CPU
-    path, and (c) `reconstruct_dense_triton` is also called DIRECTLY
-    (bypassing the dispatcher entirely) and checked against the same
-    oracle, confirming it is a real, independently-callable kernel path and
-    not just a name the dispatcher happens to route through.
-    """
-
-    def _explode(*args, **kwargs):
-        raise AssertionError("reconstruct_dense_cpu must not be called when CUDA is available")
-
-    monkeypatch.setattr(kernel, "reconstruct_dense_cpu", _explode)
-
-    n_layers, n_kv, T, head_dim = 2, 2, 20, 8
-    r_t, r_d = 3, 4
-    g = torch.Generator().manual_seed(80)
-    X = torch.randn(n_layers, n_kv, T, head_dim, generator=g, dtype=torch.float32)
-    approx = Tucker2Partial().fit(X, (n_layers, n_kv, r_t, r_d))
-    tucker = canonicalize_tucker_factors(approx.core, approx.factors[2], approx.factors[3])
-    expected = reconstruct_dense(tucker, None, slot=0)
-
-    tucker_cuda = _tucker_to_device(tucker, "cuda")
-    assert kernel.select_backend(tucker_cuda.core.device) == "triton"
-
-    # Must not raise (proves reconstruct_dense_cpu was never reached) and
-    # must match the CPU oracle computed separately, above, before the
-    # monkeypatch was installed.
-    got = kernel.reconstruct_dense(tucker_cuda, None, slot=0).cpu()
-    _assert_close_per_element(got, expected, ulp_mult=48, label="dispatcher triton path (CPU path explodes)")
-
-    # Direct call to the Triton entry point, bypassing the dispatcher
-    # entirely -- confirms it is independently correct, not just reachable.
-    got_direct = kernel.reconstruct_dense_triton(tucker_cuda, None, slot=0).cpu()
-    _assert_close_per_element(got_direct, expected, ulp_mult=48, label="direct reconstruct_dense_triton call")
-
-
 # ------------------------------------------------------------- FlashJoLT Step 5
 # Fused decode attention (BATCH=1, QUERY LENGTH=1): `kernel.fused_decode_
 # attention*`. Parity targets: `reference.attention_on_factors` restricted
@@ -2382,8 +1575,7 @@ def test_fused_decode_attention_cpu_matches_both_oracles():
 def test_fused_decode_attention_cpu_zero_length_tail_equals_no_tail():
     """A zero-length tail (T_tail==0) must match tail=None exactly on the
     CPU-fallback path -- mirrors the zero-length-tail convention tested
-    elsewhere in this file for `attention_on_factors` /
-    `reconstruct_dense_k_post_rope_with_tail`.
+    elsewhere in this file for `attention_on_factors`.
     """
 
     n_kv, T, head_dim, n_rep = 2, 40, 8, 2
@@ -2871,9 +2063,9 @@ def test_triton_fused_decode_peak_memory_is_block_bounded():
 # ----------------------------------------------- CUDA-gated (production ranks)
 # Blocker-1 regression coverage (adversarial pre-launch review, 2026-07-20):
 # every Triton test above uses token/feature ranks 4-19, all at or below the
-# 16-lane block floor / the _BLOCK_RANK chunk cap, so the whole-rank
-# BLOCK_R*/BLOCK_F* tiles those tests compiled were structurally incapable of
-# exceeding shared memory -- while the real Mistral sweep's allocator drives
+# 16-lane block floor / the launch config's rank-block cap, so the
+# whole-rank BLOCK_RK*/BLOCK_FK* tiles those tests compiled were structurally
+# incapable of exceeding shared memory -- while the real Mistral sweep's allocator drives
 # token ranks up to 256 (q_cap schedule at ctx 8192) and feature ranks up to
 # head_dim=128, where the pre-fix kernels raised triton OutOfResources at 18
 # of 20 real grid points (192512-696320 bytes required vs. the A100's 166912
@@ -2906,11 +2098,11 @@ def test_triton_kernels_launch_at_production_ranks_ctx8192():
     """LAUNCHABILITY at the production envelope: n_kv=8, T=8192,
     head_dim=128 (Mistral-7B-v0.3 geometry), token_rank=256 (the allocator's
     q_cap schedule at ctx 8192), feature_rank=head_dim=128, 4-bit residuals
-    on both K and V. Both the fused decode kernel and the reconstruction
-    kernels must LAUNCH (no triton OutOfResources) and produce finite,
-    correctly-shaped output. This test fails on the pre-fix whole-rank-tile
-    kernels -- it is the unit-level guard for the 20-point real-K/V
-    launchability acceptance gate run on orion.
+    on both K and V. The fused decode kernel must LAUNCH (no triton
+    OutOfResources) and produce finite, correctly-shaped output. This test
+    fails on the pre-fix whole-rank-tile kernels -- it is the unit-level
+    guard for the 20-point real-K/V launchability acceptance gate run on
+    orion.
 
     Factors are built directly at the target shapes (scaled randn -- rank/
     shape, not values, determine block sizes and shared-memory footprint);
@@ -2948,19 +2140,11 @@ def test_triton_kernels_launch_at_production_ranks_ctx8192():
     assert out.shape == (n_q, head_dim)
     assert torch.isfinite(out).all()
 
-    k_post = kernel.reconstruct_dense_k_post_rope_triton(tucker, residual_k, 0, cos, sin)
-    assert k_post.shape == (n_kv, T, head_dim)
-    assert torch.isfinite(k_post).all()
-
-    v_dense = kernel.reconstruct_dense_triton(tucker, residual_v, 0)
-    assert v_dense.shape == (n_kv, T, head_dim)
-    assert torch.isfinite(v_dense).all()
-
 
 @requires_cuda
 def test_triton_kernels_production_ranks_match_cpu_reference():
-    """PARITY on the chunked-rank code path: token_rank=256 (8 chunks of
-    _BLOCK_RANK=32) and feature_rank=128 (4 chunks) exercise genuine
+    """PARITY on the chunked-rank code path: token_rank=256 (8 chunks of the
+    launch config's rank-block cap, 32) and feature_rank=128 (4 chunks) exercise genuine
     multi-chunk fp32 accumulation, which every earlier parity test's rank
     4-19 (single chunk) could not reach. T=320 keeps the pure-fp32 CPU
     reference affordable while spanning 10 fused-kernel token blocks and
@@ -2996,10 +2180,6 @@ def test_triton_kernels_production_ranks_match_cpu_reference():
         scale=scale, causal=True,
     )
     expected_attn = attention_on_factors(group, slot, attn).squeeze(1)
-    expected_recon_k = reconstruct_dense_k_post_rope(
-        group.tucker_k, group.residual_k[slot], slot, cos, sin
-    )
-    expected_recon_v = reconstruct_dense(group.tucker_v, group.residual_v[slot], slot)
 
     tucker_k_cuda = _tucker_to_device(group.tucker_k, "cuda")
     tucker_v_cuda = _tucker_to_device(group.tucker_v, "cuda")
@@ -3015,20 +2195,6 @@ def test_triton_kernels_production_ranks_match_cpu_reference():
     _assert_close_per_element(
         got_attn, expected_attn, ulp_mult=256,
         label="fused decode triton production ranks (256/128) vs attention_on_factors",
-    )
-
-    got_k = kernel.reconstruct_dense_k_post_rope_triton(
-        tucker_k_cuda, residual_k_cuda, slot, cos_cuda, sin_cuda
-    ).cpu()
-    _assert_close_per_element(
-        got_k, expected_recon_k, ulp_mult=256,
-        label="reconstruct K post-RoPE triton production ranks (256/128) vs reference",
-    )
-
-    got_v = kernel.reconstruct_dense_triton(tucker_v_cuda, residual_v_cuda, slot).cpu()
-    _assert_close_per_element(
-        got_v, expected_recon_v, ulp_mult=256,
-        label="reconstruct V triton production ranks (256/128) vs reference",
     )
 
 

@@ -1,6 +1,6 @@
 """Tests for `Tucker2PartialMode2LowRank` (the production speedup variant).
 
-Run directly:  python codebase/tests/test_tucker2_partial_lowrank.py
+Run: pytest tests/test_tucker2_partial_lowrank.py
 
 Verifies the lib-level invariants that make ``tucker_joint_fast`` safe as a
 drop-in replacement for ``tucker_jl_joint``:
@@ -24,9 +24,6 @@ drop-in replacement for ``tucker_jl_joint``:
 """
 
 from __future__ import annotations
-
-import sys
-from pathlib import Path
 
 import torch
 
@@ -316,51 +313,3 @@ def test_config_q_cap_must_be_positive() -> None:
     except ValueError:
         raised = True
     assert raised, "q_cap=0 must raise ValueError"
-
-
-def main() -> int:
-    test_shapes_match_baseline()
-    print("OK test_shapes_match_baseline")
-    test_tail_mass_matches_omitted_frobenius()
-    print("OK test_tail_mass_matches_omitted_frobenius")
-    test_footprint_bytes_identical_at_same_ranks()
-    print("OK test_footprint_bytes_identical_at_same_ranks")
-    test_reconstruction_error_within_band()
-    print("OK test_reconstruction_error_within_band")
-    test_alloc_then_fit_reuses_mode2_basis()
-    print("OK test_alloc_then_fit_reuses_mode2_basis")
-    test_max_ranks_caps_mode2_at_q_cap()
-    print("OK test_max_ranks_caps_mode2_at_q_cap")
-    test_resolve_q_cap_policy()
-    print("OK test_resolve_q_cap_policy")
-    test_resolve_q_cap_legacy_positional_override()
-    print("OK test_resolve_q_cap_legacy_positional_override")
-    test_resolve_q_cap_backward_compatible_small_T()
-    print("OK test_resolve_q_cap_backward_compatible_small_T")
-    test_resolve_q_cap_t_aware_growth()
-    print("OK test_resolve_q_cap_t_aware_growth")
-    test_resolve_q_cap_monotonic_in_T()
-    print("OK test_resolve_q_cap_monotonic_in_T")
-    test_resolve_q_cap_hard_max()
-    print("OK test_resolve_q_cap_hard_max")
-    test_resolve_q_cap_override_wins_over_T()
-    print("OK test_resolve_q_cap_override_wins_over_T")
-    test_config_bytes_budget_lowrank_requires_qcap()
-    print("OK test_config_bytes_budget_lowrank_requires_qcap")
-    test_config_bytes_budget_lowrank_with_explicit_qcap_ok()
-    print("OK test_config_bytes_budget_lowrank_with_explicit_qcap_ok")
-    test_config_ratio_budget_lowrank_default_qcap_ok()
-    print("OK test_config_ratio_budget_lowrank_default_qcap_ok")
-    test_mode3_gram_singvals_match_exact()
-    print("OK test_mode3_gram_singvals_match_exact")
-    test_mode3_gram_fit_matches_exact_svd_fit()
-    print("OK test_mode3_gram_fit_matches_exact_svd_fit")
-    test_mode3_gram_singvals_length_on_degenerate_shape()
-    print("OK test_mode3_gram_singvals_length_on_degenerate_shape")
-    test_config_q_cap_must_be_positive()
-    print("OK test_config_q_cap_must_be_positive")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -18,7 +18,7 @@ green here and lights up automatically the moment a GPU is available; there
 are currently none written for that reason (no Triton implementation exists
 yet), but the guard pattern is in place below for use.
 
-Run: .venv/bin/python -m pytest codebase/tests/test_unpack_conformance.py -v
+Run: .venv/bin/python -m pytest tests/test_unpack_conformance.py -v
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-import pytest
 import torch
 
 from flashjolt.kernels.reference import _reconstruct_block, unpack_block
@@ -254,22 +253,7 @@ def test_reconstruct_block_never_calls_unpack_block_when_residual_is_none(monkey
     assert out.shape == (T, head_dim)
 
 
-# ------------------------------------------------------------- CUDA readiness
-# The Triton `unpack_block` kernel now exists (`flashjolt/kernels/
-# triton_unpack.py::unpack_block_triton`) and was manually validated on the
-# A100 (1163 vectors, 0 failures -- see tasks/status.md). This wires it into
-# the same exhaustive conformance oracle the CPU paths above already run
-# through, so a green suite actually proves the kernel is tested, not just
-# that a placeholder was left green by construction. Skips cleanly on this
-# CPU-only dev machine and lights up on a CUDA/Triton host (e.g. orion).
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/Triton; no GPU on this machine")
-def test_triton_unpack_block_conforms_to_every_vector():
-    from flashjolt.kernels.triton_unpack import unpack_block_triton
-
-    report = run_conformance(unpack_block_triton, device="cuda")
-    assert report.all_passed, (
-        f"unpack_block_triton failed conformance: {report.summary()}\n"
-        f"first failures: {report.failed[:10]}"
-    )
+# The Triton `unpack_block` kernel's own CUDA-gated conformance test
+# (`test_triton_unpack_block_conforms_to_every_vector`) lives in
+# `test_triton_unpack.py`, which owns the Triton dispatch path end to end;
+# this file stays scoped to the CPU-only conformance oracle above.

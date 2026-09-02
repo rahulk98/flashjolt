@@ -20,6 +20,14 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+# Shared CUDA/Triton gate: every test that exercises the real Triton kernel
+# skips on a machine with no GPU (e.g. this Mac dev box) and runs on orion.
+# One shared marker so every such test file gates on exactly the same
+# condition, imported rather than each file redefining its own copy.
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA/Triton; no GPU on this machine"
+)
+
 MISTRAL_MODEL_ID = "mistralai/Mistral-7B-v0.3"  # hub ID: fallback only, see _resolve_mistral_source
 # `FLASHJOLT_TEST_MODEL_DIR` is this repo's convention for "a local model
 # checkout lives here" (see also test_flashjolt_attention.py / test_mha_

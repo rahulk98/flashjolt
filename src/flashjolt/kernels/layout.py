@@ -85,7 +85,7 @@ is to be simple to validate.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 
@@ -447,35 +447,6 @@ def canonicalize_residual_payload(
     return out
 
 
-# ------------------------------------------------------------------- item 5
-
-
-@dataclass
-class CompressionSpec:
-    """Separate K/V ranks and residual bit widths for one group (item 5).
-    Purely descriptive/validating -- `TuckerGroupFactors` and
-    `ResidualPayload` carry the actual tensors; this cross-checks them.
-    """
-
-    token_rank_k: int
-    feature_rank_k: int
-    token_rank_v: int
-    feature_rank_v: int
-    bits_k: int
-    bits_v: int
-
-    def validate(self) -> None:
-        for name, val in (
-            ("token_rank_k", self.token_rank_k),
-            ("feature_rank_k", self.feature_rank_k),
-            ("token_rank_v", self.token_rank_v),
-            ("feature_rank_v", self.feature_rank_v),
-        ):
-            _check(val >= 1, f"CompressionSpec.{name} must be >= 1, got {val}")
-        _check(self.bits_k in VALID_BITS, f"CompressionSpec.bits_k must be one of {VALID_BITS}, got {self.bits_k}")
-        _check(self.bits_v in VALID_BITS, f"CompressionSpec.bits_v must be one of {VALID_BITS}, got {self.bits_v}")
-
-
 # ------------------------------------------------------------------- item 7
 
 
@@ -495,9 +466,6 @@ class HeadMap:
 
     def group_size(self) -> int:
         return self.num_query_heads // self.num_kv_heads
-
-    def kv_head_for_query(self, q_head: int) -> int:
-        return q_head // self.group_size()
 
     def query_heads_for_kv(self, kv_head: int) -> list[int]:
         n_rep = self.group_size()

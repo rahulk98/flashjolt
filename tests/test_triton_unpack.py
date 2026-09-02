@@ -29,12 +29,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-import pytest
 import torch
 
 from flashjolt.kernels import reference
 from flashjolt.kernels.unpack_conformance import run_conformance
 from flashjolt.residuals._quant import pack
+
+from conftest import requires_cuda
 
 
 # --------------------------------------------------------- import / dispatch
@@ -131,7 +132,7 @@ def test_unpack_block_cpu_is_reference_unpack_block():
 # triton_unpack.py's A100 runbook for the exact command sequence.
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/Triton; no GPU on this machine")
+@requires_cuda
 def test_triton_unpack_block_conforms_to_every_vector():
     from flashjolt.kernels.triton_unpack import unpack_block_triton
 
@@ -142,7 +143,7 @@ def test_triton_unpack_block_conforms_to_every_vector():
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/Triton; no GPU on this machine")
+@requires_cuda
 def test_select_backend_reports_triton_on_cuda():
     from flashjolt.kernels.triton_unpack import select_backend
 
@@ -150,7 +151,7 @@ def test_select_backend_reports_triton_on_cuda():
     assert select_backend(torch.device("cuda")) == "triton"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/Triton; no GPU on this machine")
+@requires_cuda
 def test_triton_and_cpu_agree_on_real_payload_shapes():
     """Bit-exact parity between the Triton kernel and the CPU reference on
     realistic `ResidualPayload`-shaped data (not just the small synthetic

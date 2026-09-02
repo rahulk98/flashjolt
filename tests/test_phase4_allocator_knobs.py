@@ -4,12 +4,9 @@ Guards the core invariant: with every new param at its default, the allocation
 is byte-identical to the production path. Plus one behaviour test per knob
 (force_bits, couple_kv, uniform_rank).
 
-Run directly:  python codebase/tests/test_phase4_allocator_knobs.py
+Run: pytest tests/test_phase4_allocator_knobs.py
 """
 from __future__ import annotations
-
-import sys
-from pathlib import Path
 
 import torch
 
@@ -104,27 +101,3 @@ def test_uniform_rank_shares_profile_across_groups() -> None:
         vals = {ranks[g_idx][m] for g_idx in range(len(groups))}
         assert len(vals) == 1, f"uniform_rank mode {m} not shared: {vals}"
     print(f"  uniform_rank shares active-mode ranks: {ranks}")
-
-
-def main() -> int:
-    tests = [
-        test_defaults_byte_identical,
-        test_force_bits_pins_every_group,
-        test_force_bits_validation,
-        test_couple_kv_false_decouples_k_from_v,
-        test_uniform_rank_shares_profile_across_groups,
-    ]
-    failed = 0
-    for t in tests:
-        print(f"\n[{t.__name__}]")
-        try:
-            t()
-        except AssertionError as e:
-            failed += 1
-            print(f"  FAIL: {e}")
-    print(f"\n{'=' * 60}\n{len(tests) - failed}/{len(tests)} passed")
-    return 1 if failed else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

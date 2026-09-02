@@ -4,12 +4,10 @@ from typing import Literal
 
 import torch
 
-from .base import GroupingStrategy
-
 AlignmentSource = Literal["k_only", "v_only", "joint"]
 
 
-class AdaptiveGrouping(GroupingStrategy):
+class AdaptiveGrouping:
     def __init__(
         self,
         alignment_source: AlignmentSource = "k_only",
@@ -79,11 +77,11 @@ class AdaptiveGrouping(GroupingStrategy):
 
 
 def parse_grouping_id(
-    spec: str | GroupingStrategy,
+    spec: str | AdaptiveGrouping,
     *,
     alignment_source: str = "k_only",
-) -> GroupingStrategy:
-    if isinstance(spec, GroupingStrategy):
+) -> AdaptiveGrouping:
+    if isinstance(spec, AdaptiveGrouping):
         return spec
     if spec == "adaptive":
         return AdaptiveGrouping(alignment_source=alignment_source)

@@ -2,7 +2,7 @@
 and `pack`/`unpack` (`flashjolt/residuals/_quant.py`).
 
 PARTIAL port from the thesis repo's `tests/test_quant_payload.py`: that file
-also covered `Approximation.quantize_payload_` byte-parity against
+also covered payload quantization byte-parity against
 `experiments.downstream.byte_accounting`, and the opt-in `quant_bits` on the
 four experiment/baseline method Compressors (tucker_jl_joint,
 tucker_joint_fast, xkv, per_head_svd) -- all of that imports

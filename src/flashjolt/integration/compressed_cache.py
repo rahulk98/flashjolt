@@ -105,12 +105,8 @@ class CompressedKVCache(_HFCache):
         # transformers v5's Cache.__init__ requires either `layers=` or
         # `layer_class_to_replicate=`. We override the entire layer-delegated
         # surface (update, get_seq_length, get_mask_sizes, ...), so an empty
-        # list satisfies the parent without affecting our state. On older
-        # transformers (v4) Cache.__init__ takes no args; fall back.
-        try:
-            super().__init__(layers=[])
-        except TypeError:
-            super().__init__()
+        # list satisfies the parent without affecting our state.
+        super().__init__(layers=[])
         self.config = config
         self.model = model
 
@@ -359,12 +355,6 @@ class CompressedKVCache(_HFCache):
             self._flashjolt_installation.uninstall()
             self._flashjolt_installation = None
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.detach()
-
     @property
     def fused_latched(self) -> bool | None:
         """The FlashJoLT fused-decode-attention adapter's per-prompt latch
@@ -495,7 +485,7 @@ class CompressedKVCache(_HFCache):
         self._prefill_v.clear()
 
         cfg = self.config
-        grouper = parse_grouping_id(cfg.grouping, alignment_source=cfg.alignment_source)
+        grouper = parse_grouping_id(cfg.grouping, alignment_source="k_only")
         groups = grouper.assign(layers_for_alloc)
 
         # Stack per group.

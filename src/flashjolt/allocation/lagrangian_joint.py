@@ -4,7 +4,7 @@ import torch
 
 from ..decompositions.base import Decomposition
 from ..residuals.jl_rotated import JLRotatedResidual
-from .base import BudgetSpec, RankAllocator
+from .base import BudgetSpec
 from .memory import mem_original, mem_tucker4d_compressed
 
 _BIT_CHOICES: tuple[int, ...] = (0, 2, 4, 8)
@@ -63,7 +63,7 @@ def _greedy_ranks_for_group(
     return ranks
 
 
-class JointTuckerJLAllocator(RankAllocator):
+class JointTuckerJLAllocator:
     """Joint Lagrangian over Tucker ranks AND JL residual bits per group.
 
     The existing two-stage flow (rank allocation, then a separate greedy
@@ -316,28 +316,14 @@ class JointTuckerJLAllocator(RankAllocator):
         total_original_bytes = sum(mem_original(d, dtype_bytes) for d in per_group_dims)
         if budget.mode == "ratio":
             target_bytes = int(total_original_bytes / budget.value)
-        elif budget.mode == "bytes":
-            target_bytes = int(budget.value)
         else:
-            target_bytes = None
-            full_energy = sum(
-                sum(float((s ** 2).sum()) for s in sigs) / max(1, len(sigs))
-                for sigs in per_group_sigmas
-            )
-            target_resid = (float(budget.value) ** 2) * full_energy
+            target_bytes = int(budget.value)
 
         def total_bytes_for(ranks_list: list[list[int]], bits_list: list[int]) -> int:
             tot = 0
             for g in range(len(groups)):
                 tot += mem_tucker4d_compressed(tuple(ranks_list[g]), per_group_dims[g], dtype_bytes)
                 tot += self._residual_bytes(bits_list[g], per_group_dims[g])
-            return tot
-
-        def residual_energy_for(ranks_list: list[list[int]], bits_list: list[int]) -> float:
-            tot = 0.0
-            for g in range(len(groups)):
-                tail = self._tail_energy(per_group_sigmas[g], ranks_list[g], self.active_modes)
-                tot += per_group_eps2[g][bits_list[g]] * tail
             return tot
 
         all_sigmas = torch.cat([s.flatten() for sigs in per_group_sigmas for s in sigs])
@@ -360,26 +346,15 @@ class JointTuckerJLAllocator(RankAllocator):
                 per_group_eps2,
                 dtype_bytes,
             )
-            if target_bytes is not None:
-                cur = total_bytes_for(ranks_list, bits_list)
-                if abs(cur - target_bytes) <= self.tol_frac * target_bytes:
-                    best = (ranks_list, bits_list)
-                    break
-                if cur > target_bytes:
-                    lo = mid  # too many bytes -> raise lambda
-                else:
-                    hi = mid
+            cur = total_bytes_for(ranks_list, bits_list)
+            if abs(cur - target_bytes) <= self.tol_frac * target_bytes:
                 best = (ranks_list, bits_list)
+                break
+            if cur > target_bytes:
+                lo = mid  # too many bytes -> raise lambda
             else:
-                resid = residual_energy_for(ranks_list, bits_list)
-                if abs(resid - target_resid) <= self.tol_frac * max(target_resid, 1e-12):
-                    best = (ranks_list, bits_list)
-                    break
-                if resid > target_resid:
-                    hi = mid
-                else:
-                    lo = mid
-                best = (ranks_list, bits_list)
+                hi = mid
+            best = (ranks_list, bits_list)
 
         assert best is not None
         ranks_out = [tuple(int(r) for r in best[0][g]) for g in range(len(groups))]
@@ -420,9 +395,6 @@ class JointTuckerJLAllocator(RankAllocator):
             #             original bytes so the same ratio on each == the
             #             combined ratio (value unchanged).
             #   bytes  -> split the absolute byte budget 50/50 across K and V.
-            #   error  -> the relative-error target applies per tensor (each
-            #             side hit independently); this is the intended
-            #             "independent K/V" semantics.
             if budget.mode == "bytes":
                 side_budget = BudgetSpec(
                     mode="bytes",

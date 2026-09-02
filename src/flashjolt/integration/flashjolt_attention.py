@@ -220,7 +220,7 @@ class FlashJoltInstallation:
     behind, even a pass-through one.
     """
 
-    def __init__(self, attn_modules: list, state: _RuntimeState, model=None):
+    def __init__(self, attn_modules: list, state: _RuntimeState, model):
         self._attn_modules = list(attn_modules)
         self.state = state
         # Back-reference to the model this handle is installed on, so
