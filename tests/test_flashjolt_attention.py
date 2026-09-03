@@ -1016,13 +1016,16 @@ def test_install_failure_detaches_capture_no_leak():
     reason="requires CUDA + FLASHJOLT_TEST_MODEL_DIR pointing at a local model checkout; runs on orion",
 )
 def test_real_model_fused_decode_matches_dense_generation(monkeypatch):
-    """End-to-end gate: fused-decode-adapter generation on a REAL local
-    model vs. plain dense `model.generate()` (no compression at all), run in
-    fp32 so fused and dense are the same computation (expected diff ~1e-6;
-    measured 1.05e-06 on Qwen2.5-0.5B layer 0 step 0). Tolerance is DERIVED
-    (never a magic number) from `ATTN_MIN_TOL` via `helpers.py`'s
-    tolerance-derivation machinery, giving a tight ~1e-3 logit tolerance
-    that is honest for same-dtype fused-vs-dense.
+    """End-to-end gate: fused-decode-adapter generation vs. dense
+    reconstruction generation on a REAL local model, same compressed
+    factors on both sides (`fused="off"` for dense, default fused for the
+    other), run in fp32 so the two are the same computation on identical
+    compressed factors (expected diff ~1e-6; measured 1.05e-06 on
+    Qwen2.5-0.5B layer 0, identical tokens). Comparing against the
+    UNCOMPRESSED base model here would measure compression loss, not a
+    fused-kernel regression -- that comparison lives in
+    `tests/integration/test_compressed_cache.py`. Tolerance is
+    `helpers.LOGIT_TOL` (1e-3), tight because both sides are fp32.
 
     bf16 fused-vs-dense is NOT asserted here: on bias-heavy models (e.g.
     Qwen2.5-0.5B, |K| ~130 vs ~7 on Mistral-7B) bf16 score rounding before
@@ -1040,15 +1043,7 @@ def test_real_model_fused_decode_matches_dense_generation(monkeypatch):
     """
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    from helpers import (
-        ATTN_MIN_TOL,
-        LOGIT_MIN_TOL,
-        LOGIT_SAFETY_FACTOR,
-        STEP0_SANITY_TOL,
-        derive_tolerance,
-        exact_sequence_match,
-        max_abs_diff,
-    )
+    from helpers import LOGIT_TOL, STEP0_SANITY_TOL, exact_sequence_match, max_abs_diff
 
     # fp32 only: fused and dense are the same computation in fp32, so this
     # is a real regression gate (see docstring for why bf16 is not asserted).
@@ -1066,8 +1061,7 @@ def test_real_model_fused_decode_matches_dense_generation(monkeypatch):
     ids = tokenizer(prompt, return_tensors="pt").input_ids.to(device)
     attention_mask = torch.ones_like(ids)
 
-    logit_tol = derive_tolerance(ATTN_MIN_TOL, LOGIT_SAFETY_FACTOR, LOGIT_MIN_TOL)
-
+    logit_tol = LOGIT_TOL
     max_new_tokens = 12
     gen_kwargs = dict(
         max_new_tokens=max_new_tokens, min_new_tokens=max_new_tokens, do_sample=False,
@@ -1075,8 +1069,15 @@ def test_real_model_fused_decode_matches_dense_generation(monkeypatch):
         pad_token_id=tokenizer.eos_token_id,
     )
 
-    with torch.no_grad():
-        gen_dense = model_fp32.generate(ids, **gen_kwargs)
+    dense_cfg = CompressedCacheConfig(target_compression_ratio=3.0, fused="off")
+    dense_cache = CompressedKVCache(dense_cfg, model=model_fp32)
+    dense_installation = fj_attn.install(model_fp32, dense_cache)
+    try:
+        with torch.no_grad():
+            gen_dense = model_fp32.generate(ids, past_key_values=dense_cache, **gen_kwargs)
+    finally:
+        dense_installation.uninstall()
+        dense_cache.detach()
 
     cfg = CompressedCacheConfig(target_compression_ratio=3.0)
     cache = CompressedKVCache(cfg, model=model_fp32)
@@ -1105,7 +1106,7 @@ def test_real_model_fused_decode_matches_dense_generation(monkeypatch):
 
     step0_diff = max_abs_diff(gen_fused.scores[0][0], gen_dense.scores[0][0])
     assert step0_diff <= STEP0_SANITY_TOL, (
-        f"step-0 logits (both from the real, uncompressed prefill forward) differ "
+        f"step-0 logits (both from the compressed-cache prefill forward) differ "
         f"by {step0_diff} -- harness wiring bug, not a fused-kernel issue"
     )
 

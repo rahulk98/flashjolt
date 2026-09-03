@@ -99,7 +99,8 @@ def _kv_width() -> int:
     first 4 greedy tokens at ratio 2x.
     """
     cfg = AutoConfig.from_pretrained(_model_path())
-    return cfg.num_key_value_heads * cfg.head_dim
+    head_dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
+    return cfg.num_key_value_heads * head_dim
 
 
 def _load() -> tuple[object, object, torch.Tensor, torch.device]:
