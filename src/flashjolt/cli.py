@@ -77,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForCausalLM.from_pretrained(
-        args.model, torch_dtype=dtype, attn_implementation="eager"
+        args.model, dtype=dtype, attn_implementation="eager"
     )
     model = model.to(device)
     model.eval()
