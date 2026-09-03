@@ -1402,10 +1402,28 @@ def _assert_close_bf16_reconstruction(got: torch.Tensor, expected: torch.Tensor,
             f"element(s) in got, {n_exp_bad} in expected (of {got.numel()})"
         )
     diff = (got - expected).abs()
-    bound = _BF16_FACTOR_ATOL + _BF16_FACTOR_RTOL * expected.abs()
+    # Per-channel (last-dim) dynamic range of the oracle. bf16 rounding of
+    # the Tucker core/factor products leaves an absolute error proportional
+    # to the magnitude of the terms that CANCEL to produce the output, not
+    # to the tiny output itself -- large-magnitude K channels (e.g. Qwen2.5's
+    # k_proj bias pushes some channels to |K|~10-24, vs Mistral-7B's
+    # |K|~7.2 that the flat atol floor above was calibrated on) round-trip
+    # through bf16 (eps=2**-8) with absolute noise ~channel_max * bf16_eps,
+    # which swamps the flat atol floor at near-cancellation outputs. Add
+    # that term (4x the bf16 eps as headroom for a few compounded bf16
+    # roundings across the core/factor product, not an unbounded fudge)
+    # on top of the existing atol/rtol bound; it must never be large enough
+    # to mask a real reconstruction bug.
+    channel_max = expected.abs().amax(dim=tuple(range(expected.dim() - 1)), keepdim=True)
+    bf16_eps = 2 ** -8
+    bound = _BF16_FACTOR_ATOL + _BF16_FACTOR_RTOL * expected.abs() + 4 * bf16_eps * channel_max
     bad = diff > bound
     if bool(bad.any()):
-        flat_idx = int(diff.flatten().argmax())
+        # argmax over ALL elements can point at a PASSING element (its own
+        # bound may be far above the flat floor); restrict to the failing
+        # set and rank by how far each failure is over its own bound.
+        ratio = torch.where(bad, diff / bound, torch.zeros_like(diff))
+        flat_idx = int(ratio.flatten().argmax())
         raise AssertionError(
             f"{label}: {int(bad.sum())} element(s) (of {bad.numel()}) exceed the "
             f"bf16-factor-storage tolerance (atol={_BF16_FACTOR_ATOL}, "
