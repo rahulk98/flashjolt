@@ -44,6 +44,7 @@ Run: .venv/bin/python -m pytest tests/test_flashjolt_launch_config.py -v
 from __future__ import annotations
 
 import pytest
+import torch
 
 from flashjolt.kernels import launch_config as lc
 
@@ -436,14 +437,10 @@ def test_reduce_select_with_an_empty_ladder_raises_runtime_error():
 # --------------------------------------------------------- device query (CPU)
 
 
+@pytest.mark.skipif(torch.cuda.is_available(), reason="CPU-only fallback path; a CUDA box takes the real device query")
 def test_query_device_shared_mem_limit_falls_back_without_cuda():
-    """On this CPU-only dev machine `torch.cuda.is_available()` is False, so
-    the primary (real device query) path in `query_device_shared_mem_limit`
+    """Without CUDA the real device query in `query_device_shared_mem_limit`
     is unreachable and it must fall back to the documented A100 constant.
-    The GPU-query path itself is exercised only on a real CUDA box
-    (GPU-gated)."""
-    import torch
-
-    assert not torch.cuda.is_available(), "this test assumes a CPU-only machine"
+    The GPU-query path itself is exercised only on a real CUDA box."""
     limit = lc.query_device_shared_mem_limit(torch.device("cpu"))
     assert limit == lc.A100_SHARED_MEM_LIMIT_BYTES

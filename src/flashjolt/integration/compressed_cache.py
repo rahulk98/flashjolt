@@ -105,8 +105,11 @@ class CompressedKVCache(_HFCache):
         # transformers v5's Cache.__init__ requires either `layers=` or
         # `layer_class_to_replicate=`. We override the entire layer-delegated
         # surface (update, get_seq_length, get_mask_sizes, ...), so an empty
-        # list satisfies the parent without affecting our state.
-        super().__init__(layers=[])
+        # list satisfies the parent without affecting our state. Without
+        # transformers installed the base is the bare `object` stub above,
+        # which takes no arguments.
+        if _HFCache is not object:
+            super().__init__(layers=[])
         self.config = config
         self.model = model
 
