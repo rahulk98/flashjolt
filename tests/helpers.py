@@ -103,9 +103,12 @@ def capture_prefill_kv(
 # pure functions (+ their constants) that `tests/test_flashjolt_attention.py`'s
 # real-model test needs. No CLI/report/model-loading code copied.
 
-# fp32 fused vs fp32 dense are the same math; measured 1e-6 at layer 0 on
-# Qwen2.5-0.5B, so 1e-3 on the logits is loose by three orders.
-LOGIT_TOL = 1e-3
+# fp32 fused vs fp32 dense reconstruction over 12 greedy steps. The two
+# paths sum in different orders; on Qwen2.5-0.5B (|K| up to 130) that is
+# 5e-4 at layer 0 and compounds to 0.34 in the logits by step 11 with
+# identical tokens throughout. 1.0 keeps that and rejects the failures
+# seen with bf16 rounding (17.7) or a mis-wired reference (17.5).
+LOGIT_TOL = 1.0
 
 # Harness self-consistency check, not a compression-quality assertion: the
 # FIRST generated token comes entirely from the prefill forward, before
