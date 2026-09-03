@@ -3,7 +3,7 @@
 / `footprint_bytes`) and `flashjolt/integration/config.py`'s `dtype_bytes`
 docstring.
 
-Uses the real-fixture machinery from `tests/conftest.py` (`real_mistral_kv`,
+Uses the real-fixture machinery from `tests/conftest.py` (`real_local_kv`,
 the same fixture `test_quant_payload.py` uses) and drives `CompressedKVCache`
 via the manual injection API (`attach=False`, `inject_prefill_layer` +
 `inject_prefill_cos_sin`, `force_compress()`), mirroring
@@ -51,18 +51,18 @@ def _synthesise_cos_sin(seq_len: int, head_dim: int) -> tuple[torch.Tensor, torc
     return emb.cos().unsqueeze(0), emb.sin().unsqueeze(0)
 
 
-def _build_compressed_cache(real_mistral_kv) -> CompressedKVCache:
+def _build_compressed_cache(real_local_kv) -> CompressedKVCache:
     cfg = CompressedCacheConfig(target_compression_ratio=4.0)
     cache = CompressedKVCache(cfg, model=None, attach=False)
 
-    layer_indices = sorted(real_mistral_kv)
+    layer_indices = sorted(real_local_kv)
     for layer_idx in layer_indices:
-        k = real_mistral_kv[layer_idx]["k"].unsqueeze(0).float()  # (1, n_kv, T, d_h)
-        v = real_mistral_kv[layer_idx]["v"].unsqueeze(0).float()
+        k = real_local_kv[layer_idx]["k"].unsqueeze(0).float()  # (1, n_kv, T, d_h)
+        v = real_local_kv[layer_idx]["v"].unsqueeze(0).float()
         cache.inject_prefill_layer(layer_idx, k, v)
 
-    seq_len = real_mistral_kv[layer_indices[0]]["k"].shape[-2]
-    head_dim = real_mistral_kv[layer_indices[0]]["k"].shape[-1]
+    seq_len = real_local_kv[layer_indices[0]]["k"].shape[-2]
+    head_dim = real_local_kv[layer_indices[0]]["k"].shape[-1]
     cos, sin = _synthesise_cos_sin(seq_len, head_dim)
     cache.inject_prefill_cos_sin(cos, sin)
 
@@ -80,8 +80,8 @@ def _physical_bytes(approx) -> int:
     return sum(t.element_size() * t.numel() for t in tensors)
 
 
-def test_bf16_storage_contract_on_real_mistral_kv(real_mistral_kv):
-    cache = _build_compressed_cache(real_mistral_kv)
+def test_bf16_storage_contract_on_real_local_kv(real_local_kv):
+    cache = _build_compressed_cache(real_local_kv)
     try:
         assert cache._phase == "compressed"
         assert cache._approx_k and cache._approx_v, "force_compress() must have populated approximations"

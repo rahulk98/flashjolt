@@ -1,13 +1,14 @@
 """End-to-end generation parity tests for `CompressedKVCache`.
 
-These tests run a real model (Mistral-7B-v0.3 or LLaMA-2-13B) and compare
-greedy generation with the default `DynamicCache` against `CompressedKVCache`
-at various compression ratios. They require a GPU, the real model weights,
+These tests run a real LLaMA-family model (any model at
+`FLASHJOLT_TEST_MODEL_DIR`, or `MODEL_PATH`/a hub id) and compare greedy
+generation with the default `DynamicCache` against `CompressedKVCache` at
+various compression ratios. They require a GPU, the real model weights,
 and the venv at codebase/.venv. Designed to run on the thesis A100 server.
 
 Env vars:
-  MODEL_PATH   path or HF repo id (default: local codebase/models/mistral-7b-v0.3
-               checkout if present, else the mistralai/Mistral-7B-v0.3 hub ID)
+  MODEL_PATH   path or HF repo id (default: FLASHJOLT_TEST_MODEL_DIR if set
+               and populated, else the mistralai/Mistral-7B-v0.3 hub ID)
   PROMPT       text prompt (default: short fixed string)
   DEVICE       cuda / cpu (default: cuda if available)
   MAX_NEW      number of decoded tokens (default: 16)
@@ -19,19 +20,14 @@ Run: pytest tests/integration/test_compressed_cache.py
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
 import torch
 
-# jolt_library port: local checkout convention is FLASHJOLT_TEST_MODEL_DIR
-# (this library's env var, replacing the thesis repo's hardcoded
-# codebase/models/mistral-7b-v0.3 path -- see tests/conftest.py).
-_LOCAL_MISTRAL_DIR = (
-    Path(os.environ["FLASHJOLT_TEST_MODEL_DIR"]) / "mistral-7b-v0.3"
-    if os.environ.get("FLASHJOLT_TEST_MODEL_DIR")
-    else None
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from conftest import local_model_dir  # noqa: E402
 
 try:
     from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
@@ -64,23 +60,16 @@ def _device() -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def _local_mistral_present() -> bool:
-    return (
-        _LOCAL_MISTRAL_DIR is not None
-        and _LOCAL_MISTRAL_DIR.exists()
-        and any(_LOCAL_MISTRAL_DIR.glob("*.safetensors"))
-    )
-
-
 def _model_path() -> str:
     """MODEL_PATH env var wins if set (e.g. to point at a LLaMA-2-13B
-    checkout). Otherwise prefer the local Mistral checkout over the hub ID --
-    see module docstring."""
+    checkout). Otherwise prefer FLASHJOLT_TEST_MODEL_DIR if it is populated,
+    else fall back to a hub id -- see module docstring."""
     override = os.environ.get("MODEL_PATH")
     if override:
         return override
-    if _local_mistral_present():
-        return str(_LOCAL_MISTRAL_DIR)
+    model_dir = local_model_dir()
+    if model_dir is not None:
+        return str(model_dir)
     return "mistralai/Mistral-7B-v0.3"
 
 

@@ -16,9 +16,8 @@ ENVIRONMENT gate itself (`_run_preflight` correctly refusing fused decode
 when Triton/CUDA is unavailable) run unforced, using this machine's real
 (CPU-only) environment directly -- no mocking needed for that half.
 
-The real fused Triton kernel end to end against a real Llama-3.2-1B model is
-gated behind CUDA + a local `models/llama-3.2-1b` checkout and runs on
-orion.
+The real fused Triton kernel end to end against a real local model is gated
+behind CUDA + `FLASHJOLT_TEST_MODEL_DIR` and runs on orion.
 
 Run: .venv/bin/python -m pytest tests/test_flashjolt_attention.py -v
 """
@@ -34,30 +33,18 @@ import pytest
 import torch
 import torch.nn as nn
 
+from conftest import local_model_dir
 import flashjolt.integration.flashjolt_attention as fj_attn
 from flashjolt.kernels import kernel
 from flashjolt.integration import CompressedCacheConfig, CompressedKVCache
 
-# jolt_library port: local-model env var is FLASHJOLT_TEST_MODEL_DIR (this
-# library's convention -- see tests/conftest.py), replacing the thesis
-# repo's hardcoded codebase/models/llama-3.2-1b path.
-_LOCAL_MODEL_DIR = (
-    Path(os.environ["FLASHJOLT_TEST_MODEL_DIR"]) / "llama-3.2-1b"
-    if os.environ.get("FLASHJOLT_TEST_MODEL_DIR")
-    else None
-)
-
-
-def _local_model_available() -> bool:
-    return (
-        _LOCAL_MODEL_DIR is not None
-        and _LOCAL_MODEL_DIR.exists()
-        and any(_LOCAL_MODEL_DIR.glob("*.safetensors"))
-    )
-
+# `FLASHJOLT_TEST_MODEL_DIR` points directly at a local HF model checkout
+# (config.json + *.safetensors) of any supported LLaMA-family model -- see
+# tests/conftest.py's `local_model_dir`.
+_LOCAL_MODEL_DIR = local_model_dir()
 
 CUDA_AVAILABLE = torch.cuda.is_available()
-LLAMA_3_2_1B_AVAILABLE = _local_model_available()
+LOCAL_MODEL_AVAILABLE = _LOCAL_MODEL_DIR is not None
 
 
 # ------------------------------------------------------------ fake attention
@@ -1025,12 +1012,12 @@ def test_install_failure_detaches_capture_no_leak():
 
 
 @pytest.mark.skipif(
-    not (CUDA_AVAILABLE and LLAMA_3_2_1B_AVAILABLE),
-    reason="requires CUDA + a local models/llama-3.2-1b checkout; runs on orion",
+    not (CUDA_AVAILABLE and LOCAL_MODEL_AVAILABLE),
+    reason="requires CUDA + FLASHJOLT_TEST_MODEL_DIR pointing at a local model checkout; runs on orion",
 )
 def test_real_model_fused_decode_matches_dense_generation(monkeypatch):
-    """End-to-end gate: fused-decode-adapter generation on a REAL
-    Llama-3.2-1B vs. plain dense `model.generate()` (no compression at all).
+    """End-to-end gate: fused-decode-adapter generation on a REAL local
+    model vs. plain dense `model.generate()` (no compression at all).
     Tolerance is DERIVED (never rtol=2e-2) from a measured fp32-vs-bf16
     floor, reusing `helpers.py`'s tolerance-derivation machinery (ported from
     the thesis repo's `experiments/flashjolt/validate_model.py`, same
@@ -1074,7 +1061,13 @@ def test_real_model_fused_decode_matches_dense_generation(monkeypatch):
     ids = tokenizer(prompt, return_tensors="pt").input_ids.to(device)
     attention_mask = torch.ones_like(ids)
 
-    floor_attn, floor_logits = _measure_bf16_fp32_floor(model, model_fp32, tokenizer, prompt, probe_layer_idx=8)
+    # A middle layer, derived from the actual model's depth rather than a
+    # hardcoded index -- so this test does not assume a specific model's
+    # layer count.
+    probe_layer_idx = model.config.num_hidden_layers // 2
+    floor_attn, floor_logits = _measure_bf16_fp32_floor(
+        model, model_fp32, tokenizer, prompt, probe_layer_idx=probe_layer_idx
+    )
     logit_tol = derive_tolerance(floor_logits, LOGIT_SAFETY_FACTOR, LOGIT_MIN_TOL)
 
     max_new_tokens = 12

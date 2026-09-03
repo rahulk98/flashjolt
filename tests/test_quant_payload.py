@@ -131,17 +131,17 @@ def test_quantize_dequantize_block_preserves_shape_and_dtype(shape):
 
 
 @pytest.mark.parametrize("bits", [-1, 0, 1, 3, 5, 6, 7, 9, 16])
-def test_quantize_dequantize_block_rejects_unsupported_bits(real_mistral_kv, bits):
-    layer_idx = sorted(real_mistral_kv)[0]
-    K = real_mistral_kv[layer_idx]["k"]
+def test_quantize_dequantize_block_rejects_unsupported_bits(real_local_kv, bits):
+    layer_idx = sorted(real_local_kv)[0]
+    K = real_local_kv[layer_idx]["k"]
     with pytest.raises(ValueError):
         quantize_dequantize_block(K, bits)
 
 
 @pytest.mark.parametrize("bits", [2, 4, 8])
-def test_quantize_dequantize_block_accepts_supported_bits(real_mistral_kv, bits):
-    layer_idx = sorted(real_mistral_kv)[0]
-    K = real_mistral_kv[layer_idx]["k"]
+def test_quantize_dequantize_block_accepts_supported_bits(real_local_kv, bits):
+    layer_idx = sorted(real_local_kv)[0]
+    K = real_local_kv[layer_idx]["k"]
     x_hat, nbytes = quantize_dequantize_block(K, bits)
     assert x_hat.shape == K.shape
     assert nbytes > 0

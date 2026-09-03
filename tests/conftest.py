@@ -2,11 +2,12 @@
 
 Real-activation fixtures only -- this project's standing rule (inherited
 from the thesis repo) is that KV-compression code is NEVER tested on
-synthetic/random data. `real_mistral_kv` below extracts a FEW layers of REAL
-Mistral-7B-v0.3 pre-RoPE K / V from one real short-prompt forward pass,
-caches the (tiny) result to a local .pt file so later runs are instant, and
-`pytest.skip`s -- never fabricates data -- if the model weights are not
-present in the local HF cache.
+synthetic/random data. `real_local_kv` below extracts a FEW layers of REAL
+pre-RoPE K / V from one real short-prompt forward pass through whatever
+LLaMA-family model `FLASHJOLT_TEST_MODEL_DIR` points at, caches the (tiny)
+result to a local .pt file so later runs are instant, and `pytest.skip`s --
+never fabricates data, never downloads a model -- if no local model is
+configured.
 """
 
 from __future__ import annotations
@@ -28,19 +29,22 @@ requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA/Triton; no GPU on this machine"
 )
 
-MISTRAL_MODEL_ID = "mistralai/Mistral-7B-v0.3"  # hub ID: fallback only, see _resolve_mistral_source
-# `FLASHJOLT_TEST_MODEL_DIR` is this repo's convention for "a local model
-# checkout lives here" (see also test_flashjolt_attention.py / test_mha_
-# fallback.py); falls back to the HF hub cache when unset.
-_LOCAL_MISTRAL_DIR = (
-    Path(os.environ["FLASHJOLT_TEST_MODEL_DIR"]) / "mistral-7b-v0.3"
-    if os.environ.get("FLASHJOLT_TEST_MODEL_DIR")
-    else Path(__file__).resolve().parent.parent / "models" / "mistral-7b-v0.3"
-)
-_MISTRAL_WEIGHTS_DIR = (
-    Path.home() / ".cache" / "huggingface" / "hub" / "models--mistralai--Mistral-7B-v0.3"
-)
-_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "mistral_kv_small.pt"
+def local_model_dir() -> Path | None:
+    """`FLASHJOLT_TEST_MODEL_DIR` is this repo's convention for "a local HF
+    model checkout (config.json + *.safetensors) lives here" -- any
+    supported LLaMA-family model (LLaMA, Mistral, Qwen2), used AS the model
+    dir directly (no hardcoded subfolder name). Returns None -- never
+    downloads anything -- if the env var is unset or the directory has no
+    weights.
+    """
+    env = os.environ.get("FLASHJOLT_TEST_MODEL_DIR")
+    if not env:
+        return None
+    path = Path(env)
+    return path if path.exists() and any(path.glob("*.safetensors")) else None
+
+
+_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "real_kv_small.pt"
 # Consecutive layers (not scattered indices): flashjolt's adaptive grouping
 # groups CONSECUTIVE layers, so a real (if tiny) multi-layer group is only
 # meaningful if the fixture layers are themselves consecutive.
@@ -63,37 +67,7 @@ _FIXTURE_TEXT = (
 )
 
 
-def _local_mistral_present() -> bool:
-    return _LOCAL_MISTRAL_DIR.exists() and any(_LOCAL_MISTRAL_DIR.glob("*.safetensors"))
-
-
-def _hub_cache_mistral_present() -> bool:
-    return _MISTRAL_WEIGHTS_DIR.exists() and any(
-        _MISTRAL_WEIGHTS_DIR.rglob("*.safetensors")
-    )
-
-
-def _mistral_weights_present() -> bool:
-    """True iff Mistral-7B-v0.3 weights are already present SOMEWHERE local
-    (the FLASHJOLT_TEST_MODEL_DIR / codebase/models checkout, or an
-    already-populated HF hub cache). Never triggers a download itself --
-    only checks what is already on disk."""
-    return _local_mistral_present() or _hub_cache_mistral_present()
-
-
-def _resolve_mistral_source() -> str:
-    """Local checkout takes priority over the hub ID: using the hub ID when
-    a local checkout exists re-downloads the full ~14 GB checkpoint into
-    ~/.cache/huggingface. Falls back to the hub ID only when no local
-    checkout is present -- callers must gate on `_mistral_weights_present()`
-    first (see `real_mistral_kv`'s skip) so this never triggers a fresh
-    download when NEITHER is present."""
-    if _local_mistral_present():
-        return str(_LOCAL_MISTRAL_DIR)
-    return MISTRAL_MODEL_ID
-
-
-def _build_mistral_kv_fixture() -> dict[int, dict[str, torch.Tensor]]:
+def _build_real_kv_fixture(model_dir: Path) -> dict[int, dict[str, torch.Tensor]]:
     """One real forward pass through the full model (T~128), keeping only
     `_FIXTURE_LAYERS`' pre-RoPE K / V (float32, on CPU). Cached to
     `_FIXTURE_PATH` so this only runs once across all test sessions."""
@@ -101,7 +75,7 @@ def _build_mistral_kv_fixture() -> dict[int, dict[str, torch.Tensor]]:
 
     from helpers import capture_prefill_kv
 
-    source = _resolve_mistral_source()
+    source = str(model_dir)
     tokenizer = AutoTokenizer.from_pretrained(source)
     model = AutoModelForCausalLM.from_pretrained(
         source, torch_dtype=torch.bfloat16
@@ -130,22 +104,23 @@ def _build_mistral_kv_fixture() -> dict[int, dict[str, torch.Tensor]]:
 
 
 @pytest.fixture(scope="session")
-def real_mistral_kv() -> dict[int, dict[str, torch.Tensor]]:
-    """A few layers of REAL Mistral-7B-v0.3 pre-RoPE K / V, shape
-    (n_kv=8, T~128, d_h=128) each, float32, on CPU.
+def real_local_kv() -> dict[int, dict[str, torch.Tensor]]:
+    """A few layers of REAL pre-RoPE K / V, shape (n_kv, T~128, d_h) each,
+    float32, on CPU, from whatever LLaMA-family model
+    `FLASHJOLT_TEST_MODEL_DIR` points at.
 
     Skips the test (does not fall back to synthetic data, and never
-    downloads the model) if no weights are present locally, either as the
-    `FLASHJOLT_TEST_MODEL_DIR` checkout or in the HF hub cache.
+    downloads a model) if `FLASHJOLT_TEST_MODEL_DIR` is unset or has no
+    local weights.
     """
     if _FIXTURE_PATH.exists():
         data = torch.load(_FIXTURE_PATH, weights_only=False)
         return data["layers"]
-    if not _mistral_weights_present():
+    model_dir = local_model_dir()
+    if model_dir is None:
         pytest.skip(
-            f"{MISTRAL_MODEL_ID} weights not found under {_LOCAL_MISTRAL_DIR} or "
-            f"{_MISTRAL_WEIGHTS_DIR}; skipping real-KV test (this suite never "
-            "falls back to synthetic data, and never downloads the model -- see "
-            "the 'real caches only' rule)."
+            "FLASHJOLT_TEST_MODEL_DIR is unset or has no local weights; skipping "
+            "real-KV test (this suite never falls back to synthetic data, and "
+            "never downloads a model -- see the 'real caches only' rule)."
         )
-    return _build_mistral_kv_fixture()
+    return _build_real_kv_fixture(model_dir)

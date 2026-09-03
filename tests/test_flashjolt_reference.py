@@ -745,22 +745,23 @@ def test_attention_on_factors_peak_memory_is_block_bounded(n_q, n_kv, head_dim, 
 
 
 # ------------------------------------------------------------------- real data
-# Real Mistral-7B-v0.3 pre-RoPE K/V (see tests/conftest.py's `real_mistral_kv`
-# fixture -- cached at tests/fixtures/mistral_kv_small.pt, no model weights
-# needed to run this test on this machine). Query and the rotary table are
-# synthetic: this fixture was captured with capture_q=False (conftest.py),
-# so no real Q or real captured cos/sin exists to reuse here. That is within
-# the project's "real caches only" rule, which is about K/V activation
-# realism for the COMPRESSION math (Tucker fit + JL residual), not about
+# Real pre-RoPE K/V from whatever local model `FLASHJOLT_TEST_MODEL_DIR`
+# points at (see tests/conftest.py's `real_local_kv` fixture -- cached at
+# tests/fixtures/real_kv_small.pt, no model weights needed to run this test
+# on this machine once cached). Query and the rotary table are synthetic:
+# this fixture was captured with capture_q=False (conftest.py), so no real Q
+# or real captured cos/sin exists to reuse here. That is within the
+# project's "real caches only" rule, which is about K/V activation realism
+# for the COMPRESSION math (Tucker fit + JL residual), not about
 # Q/RoPE-table realism for the attention-plumbing check.
 
 
-def test_real_mistral_kv_reconstruction_and_attention(real_mistral_kv):
-    layer_idx = sorted(real_mistral_kv)[0]
-    K = real_mistral_kv[layer_idx]["k"]  # (8, T~142, 128), real pre-RoPE
-    V = real_mistral_kv[layer_idx]["v"]
+def test_real_local_kv_reconstruction_and_attention(real_local_kv):
+    layer_idx = sorted(real_local_kv)[0]
+    K = real_local_kv[layer_idx]["k"]  # (n_kv, T, head_dim), real pre-RoPE
+    V = real_local_kv[layer_idx]["v"]
     n_kv, T, head_dim = K.shape
-    assert n_kv == 8 and head_dim == 128, "expected real Mistral-7B-v0.3 GQA shape"
+    assert n_kv > 0 and head_dim > 0, "expected a real GQA/MHA KV shape"
 
     X_k, X_v = K.unsqueeze(0), V.unsqueeze(0)  # single-layer group
     ranks_k = (1, n_kv, min(32, T), min(64, head_dim))
@@ -781,7 +782,7 @@ def test_real_mistral_kv_reconstruction_and_attention(real_mistral_kv):
     residual_v = _payload_from_encoded(encoded_v, enc_v, tuple(E_v.shape))
 
     layout = GroupLayout(groups=[[layer_idx]])
-    n_q = 32  # real Mistral-7B-v0.3 query-head count (n_kv=8 -> GQA ratio 4:1)
+    n_q = n_kv * 4  # arbitrary GQA ratio 4:1; Q below is synthetic regardless of the source model
     head_map = HeadMap(num_query_heads=n_q, num_kv_heads=n_kv)
     group = FactorizedKVGroup(
         layout=layout, tucker_k=tucker_k, tucker_v=tucker_v,
@@ -1376,9 +1377,9 @@ def _assert_close_per_element(got: torch.Tensor, expected: torch.Tensor, *, ulp_
 # factor element; propagated through the token-rank/feature-rank Tucker
 # contraction in fp32 accumulation, the empirically measured worst-case
 # per-element absolute diff (this file's `_build_group`/`Tucker2Partial.fit`
-# synthetic scenarios, bits in {0,2,4,8}, 20 seeds, plus the real
-# Mistral-7B-v0.3 K/V fixture in `test_real_mistral_kv_reconstruction_and_
-# attention`) was ~0.0125 (synthetic, |X| ~ N(0,1)) and ~0.040 (real K,
+# synthetic scenarios, bits in {0,2,4,8}, 20 seeds, plus the real local K/V
+# fixture in `test_real_local_kv_reconstruction_and_attention`) was ~0.0125
+# (synthetic, |X| ~ N(0,1)) and ~0.040 (real K, measured on Mistral-7B-v0.3,
 # |K|_max ~ 7.2) -- both comfortably below the atol+rtol*|expected| bound
 # below (worst observed ratio to the bound: 0.32 synthetic, 0.63 real;
 # measured 2026-07-24, see notes.md). NOT rtol=2e-2 alone (banned in this
