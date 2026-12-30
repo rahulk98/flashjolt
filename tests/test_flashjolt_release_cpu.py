@@ -908,3 +908,25 @@ def test_sm80_supports_2bit_k_and_v_and_p4_rot_permutation(fresh_sm80, monkeypat
     r_one, _, _, _ = twopass._sm80_rot_tensors_and_scales(rot, 2, "fp16x1")
     got_f16_1 = p4_codes @ r_one.float().T
     torch.testing.assert_close(got_f16_1, ref, rtol=2e-2, atol=2e-2)
+
+
+def test_nvrtc_candidates_discovers_cu12_and_cu13_wheels(monkeypatch, tmp_path):
+    fake_torch_dir = tmp_path / "torch"
+    fake_torch_dir.mkdir()
+    fake_torch_init = fake_torch_dir / "__init__.py"
+    fake_torch_init.write_text("")
+    cu13 = tmp_path / "nvidia" / "cu13" / "lib" / "libnvrtc.so.13"
+    cu13.parent.mkdir(parents=True)
+    cu13.write_text("")
+    (cu13.parent / "libnvrtc-builtins.so.13").write_text("")
+    monkeypatch.setattr(torch, "__file__", str(fake_torch_init))
+    monkeypatch.setattr(torch.version, "cuda", "13.2")
+    monkeypatch.delenv(sm80.NVRTC_ENV, raising=False)
+    cands = sm80._nvrtc_candidates()
+    assert str(cu13) == cands[0]
+    assert "libnvrtc.so.13" in cands
+    assert "libnvrtc.so.12" in cands
+    assert not any("builtins" in c for c in cands)
+    monkeypatch.setattr(torch.version, "cuda", "12.6")
+    cands12 = sm80._nvrtc_candidates()
+    assert cands12.index(str(tmp_path / "nvidia" / "cuda_nvrtc" / "lib" / "libnvrtc.so.12")) < cands12.index(str(cu13))

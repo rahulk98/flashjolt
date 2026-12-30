@@ -141,16 +141,28 @@ def _atomic_write(path: Path, data: bytes) -> None:
 def _nvrtc_candidates() -> list[str]:
     env_path = os.environ.get(NVRTC_ENV)
     site = Path(torch.__file__).resolve().parent.parent
-    cands = [env_path] if env_path else []
-    cands += [
-        str(site / "nvidia" / "cuda_nvrtc" / "lib" / "libnvrtc.so.12"),
-        "libnvrtc.so.12",
-        "libnvrtc.so",
-    ]
+    cuda_ver = getattr(torch.version, "cuda", None) or ""
+    major = cuda_ver.split(".", 1)[0]
+    majors = [major] if major.isdigit() else []
+    for m in ("12", "13"):
+        if m not in majors:
+            majors.append(m)
+    cands: list[str] = [env_path] if env_path else []
+    nvidia_dir = site / "nvidia"
+    for m in majors:
+        cands.append(str(nvidia_dir / f"cu{m}" / "lib" / f"libnvrtc.so.{m}"))
+        cands.append(str(nvidia_dir / "cuda_nvrtc" / "lib" / f"libnvrtc.so.{m}"))
+    if nvidia_dir.is_dir():
+        for p in sorted(nvidia_dir.glob("*/lib/libnvrtc.so*")):
+            if "builtins" not in p.name:
+                cands.append(str(p))
+    for m in majors:
+        cands.append(f"libnvrtc.so.{m}")
+    cands.append("libnvrtc.so")
     found = ctypes.util.find_library("nvrtc")
     if found:
         cands.append(found)
-    return cands
+    return list(dict.fromkeys(cands))
 
 
 def _nvrtc():
