@@ -47,7 +47,7 @@ result = flashjolt.generate(
 
 - `text`: the decoded generation
 - `attention_path`: which attention path actually ran (`"fused"` or `"reconstruction"`)
-- `engine`: active fused decode engine when latched (`"twopass_sm80"`, `"twopass_triton"`, `"twopass_mixed"`, `"legacy_triton"`), or `None`
+- `engine`: active fused decode engine when latched (`"twopass_sm80"`, `"twopass_triton"`, `"twopass_mixed"`), or `None`
 - `fused_latched`: the cache's raw per-prompt latch decision (`None` when `fused == "off"`)
 - `fallback_reason`: the adapter's preflight refusal reason when it did not latch fused, else `None`
 - `compression_ratio`: the realized KV-cache compression ratio
@@ -68,7 +68,6 @@ Passing `--fused require` instead of `auto` makes the run hard-fail with the spe
 
 By default on CUDA `sm_80+`, FlashJoLT uses the two-pass engine with automatic `sm_80` CUDA dispatch and strict IEEE-accurate `int8x3` rotation. Optional environment variables let you select alternatives:
 
-- `FLASHJOLT_ENGINE`: `twopass` (default) or `legacy`
 - `FLASHJOLT_BACKEND`: `auto` (default, prefers custom `sm_80` CUDA kernels with Triton fallback), `sm80`, or `triton`
 - `FLASHJOLT_ROT_MODE`: `int8x3` (default strict IEEE), `int8x2`, `int8x1` (fast single-pass), `fp16x2`, `fp16x1`, `bf16x1`, or `ieee`
 - `FLASHJOLT_SM80_CACHE`: directory for cached compiled CUBIN/PTX binaries (defaults to `~/.cache/flashjolt_sm80`)

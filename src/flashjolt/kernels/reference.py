@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from ..integration.pre_rope_capture import apply_rope_to_k, rotate_half
+from ..integration.pre_rope_capture import apply_rope_to_k
 from ..residuals._quant import unpack
 from .layout import (
     AttentionInputs,
@@ -188,115 +188,6 @@ def attention_on_factors(
             tail_v_h = attn.tail_v[kv_head]
             key_positions = torch.arange(T, T + T_tail, device=device)
             _step(tail_k_h, tail_v_h, key_positions)
-
-        _assert_softmax_denominator_invariants(l, acc)
-        l_safe = torch.where(l == 0, torch.ones_like(l), l)
-        out[q_heads] = acc / l_safe.unsqueeze(-1)
-
-    return out
-
-
-def attention_on_factors_qrope(
-    group: FactorizedKVGroup,
-    layer_idx: int,
-    attn: AttentionInputs,
-    *,
-    block_size: int = 128,
-) -> torch.Tensor:
-    group.validate()
-    g_idx, slot = group.layout.layer_to_slot()[layer_idx]
-    assert g_idx == 0, (
-        "unreachable: FactorizedKVGroup.validate() enforces exactly one layout group, "
-        "so layer_to_slot() can never return a non-zero group index here"
-    )
-    residual_k = group.residual_k.get(layer_idx)
-    residual_v = group.residual_v.get(layer_idx)
-    head_map: HeadMap = group.head_map
-    attn.validate(head_map.num_query_heads, head_map.num_kv_heads, group.tucker_k.head_dim, group.tucker_k.seq_len)
-
-    T = group.tucker_k.seq_len
-    head_dim = group.tucker_k.head_dim
-    T_q = attn.query.shape[1]
-    device = attn.query.device
-    n_q = head_map.num_query_heads
-
-    out = torch.empty(n_q, T_q, head_dim, dtype=torch.float32, device=device)
-
-    for kv_head in range(head_map.num_kv_heads):
-        q_heads = head_map.query_heads_for_kv(kv_head)
-        Q = attn.query[q_heads]
-        n_rep = Q.shape[0]
-
-        m = torch.full((n_rep, T_q), float("-inf"), dtype=torch.float32, device=device)
-        l = torch.zeros((n_rep, T_q), dtype=torch.float32, device=device)
-        acc = torch.zeros((n_rep, T_q, head_dim), dtype=torch.float32, device=device)
-
-        def _step(scores_blk: torch.Tensor, V_blk: torch.Tensor, key_positions: torch.Tensor) -> None:
-            nonlocal m, l, acc
-            if attn.causal:
-                allowed = attn.query_positions.unsqueeze(-1) >= key_positions.unsqueeze(0)
-                scores_blk = scores_blk.masked_fill(~allowed.unsqueeze(0), float("-inf"))
-            if attn.attn_mask is not None:
-                if attn.attn_mask.dim() == 2:
-                    mask_slice = attn.attn_mask[:, key_positions].unsqueeze(0)
-                else:
-                    mask_slice = attn.attn_mask[q_heads][..., key_positions]
-                scores_blk = scores_blk + mask_slice
-            block_max = scores_blk.amax(dim=-1)
-            new_max = torch.maximum(m, block_max)
-            new_max_safe = torch.where(torch.isinf(new_max), torch.zeros_like(new_max), new_max)
-            correction = torch.exp(m - new_max_safe)
-            p = torch.exp(scores_blk - new_max_safe.unsqueeze(-1))
-            l = l * correction + p.sum(dim=-1)
-            acc = acc * correction.unsqueeze(-1) + torch.einsum("rts,sd->rtd", p, V_blk)
-            m = new_max
-
-        G_k = group.tucker_k.core[slot, kv_head].float()
-        U_D_k = group.tucker_k.feature_factor.float()
-        U_T = group.tucker_k.token_factor.float()
-        R_kT = residual_k.rotation.T if (residual_k is not None and residual_k.bits > 0) else None
-
-        for t0 in range(0, T, block_size):
-            t1 = min(t0 + block_size, T)
-            block_len = t1 - t0
-            cos_blk = attn.cos[t0:t1]
-            sin_blk = attn.sin[t0:t1]
-            U_T_blk = U_T[t0:t1]
-
-            scaled_k = None
-            if residual_k is not None and residual_k.bits > 0:
-                n_kv, T_k, _d = residual_k.orig_shape
-                elem_start = kv_head * T_k * head_dim + t0 * head_dim
-                elem_end = kv_head * T_k * head_dim + t1 * head_dim
-                codes = unpack_block(
-                    residual_k.packed, residual_k.bits, residual_k.numel, elem_start, elem_end
-                )
-                codes = codes.to(torch.float32).reshape(block_len, head_dim)
-                scaled_k = codes * residual_k.scale[kv_head, t0:t1].unsqueeze(-1)
-
-            scores = torch.empty(n_rep, T_q, block_len, dtype=torch.float32, device=device)
-            for r in range(n_rep):
-                for t in range(T_q):
-                    q_vec = Q[r, t]
-                    w_blk = q_vec * cos_blk - rotate_half(q_vec) * sin_blk
-                    mid = w_blk @ U_D_k
-                    mid = mid @ G_k.T
-                    row = (mid * U_T_blk).sum(-1)
-                    if scaled_k is not None:
-                        row = row + ((w_blk @ R_kT) * scaled_k).sum(-1)
-                    scores[r, t] = row * attn.scale
-
-            v_blk = _reconstruct_block(group.tucker_v, residual_v, slot, kv_head, t0, t1)
-            key_positions = torch.arange(t0, t1, device=device)
-            _step(scores, v_blk, key_positions)
-
-        if attn.tail_k is not None and attn.tail_k.shape[1] > 0:
-            T_tail = attn.tail_k.shape[1]
-            tail_k_h = attn.tail_k[kv_head]
-            tail_v_h = attn.tail_v[kv_head]
-            key_positions = torch.arange(T, T + T_tail, device=device)
-            tail_scores = torch.einsum("rtd,sd->rts", Q, tail_k_h) * attn.scale
-            _step(tail_scores, tail_v_h, key_positions)
 
         _assert_softmax_denominator_invariants(l, acc)
         l_safe = torch.where(l == 0, torch.ones_like(l), l)

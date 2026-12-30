@@ -105,3 +105,34 @@ def exact_sequence_match(seq_a: Sequence[int], seq_b: Sequence[int]) -> dict:
         "len_b": len(seq_b),
         "first_divergence_idx": first_divergence_idx,
     }
+
+
+def make_rope(T: int, d: int) -> tuple[torch.Tensor, torch.Tensor]:
+    pos = torch.arange(T, dtype=torch.float32)
+    inv = 1.0 / (10000 ** (torch.arange(0, d, 2, dtype=torch.float32) / d))
+    emb = torch.cat([torch.outer(pos, inv)] * 2, dim=-1)
+    return emb.cos(), emb.sin()
+
+
+def make_residual(bits: int, n_kv: int, T: int, d: int, g: torch.Generator, seed: int):
+    from flashjolt.kernels.layout import canonicalize_residual_payload
+    from flashjolt.residuals.jl_rotated import JLRotatedResidual
+
+    if bits == 0:
+        return None
+    enc = JLRotatedResidual(bits=bits, seed=seed)
+    p = enc.encode(torch.randn(n_kv, T, d, generator=g) * 0.3).payload
+    return canonicalize_residual_payload(
+        packed=p.packed, scale=p.scale, bits=p.bits, numel=p.numel,
+        rotation=enc._rotation(d, p.packed.device, torch.float32), orig_shape=(n_kv, T, d),
+    )
+
+
+def make_tucker(slots: int, n_kv: int, T: int, d: int, r: int, f: int, g: torch.Generator):
+    from flashjolt.kernels.layout import TuckerGroupFactors
+
+    return TuckerGroupFactors(
+        core=torch.randn(slots, n_kv, r, f, generator=g) / r ** 0.5,
+        token_factor=torch.randn(T, r, generator=g),
+        feature_factor=torch.randn(d, f, generator=g) / f ** 0.5,
+    )

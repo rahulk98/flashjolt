@@ -2,7 +2,7 @@ import json
 
 import pytest
 import torch
-from test_flashjolt_kernel_cpu import _residual, _tucker
+from helpers import make_residual as _residual, make_tucker as _tucker
 
 from flashjolt.kernels import store
 from flashjolt.integration.compressed_cache import FlashJoltFactorHandle as Handle

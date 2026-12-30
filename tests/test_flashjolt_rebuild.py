@@ -1,6 +1,6 @@
 import pytest
 import torch
-from test_flashjolt_kernel_cpu import _residual, _rope, _tucker
+from helpers import make_residual as _residual, make_rope as _rope, make_tucker as _tucker
 
 from flashjolt.kernels import reference
 from flashjolt.kernels.rebuild import rebuild_all, rebuild_k, rebuild_v

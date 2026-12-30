@@ -356,16 +356,44 @@ def test_chunk_size_bounds_the_per_chunk_workspace(batch, max_t, expected):
     assert b_c == 1 or b_c * max_t <= 16 * 8192
 
 
-def test_twopass_is_selected_only_for_cuda_and_the_twopass_engine(monkeypatch):
-    monkeypatch.setattr(fj_kernel, "_get_twopass_module", lambda: twopass)
-    monkeypatch.delenv(fj_kernel.ENGINE_ENV, raising=False)
-    assert fj_kernel._twopass_for(torch.device("cpu")) is None
-    assert fj_kernel._twopass_for(torch.device("cuda", 0)) is twopass
-    monkeypatch.setenv(fj_kernel.ENGINE_ENV, "legacy")
-    assert fj_kernel._twopass_for(torch.device("cuda", 0)) is None
-    monkeypatch.setenv(fj_kernel.ENGINE_ENV, "bogus")
-    with pytest.raises(ValueError):
-        fj_kernel.active_engine()
+def test_cuda_always_uses_twopass_and_legacy_is_removed():
+    assert not hasattr(fj_kernel, "ENGINE_ENV")
+    assert not hasattr(fj_kernel, "_fused_decode_kernel")
+    assert not hasattr(fj_kernel, "_fused_decode_reduce_kernel")
+    assert not hasattr(fj_kernel, "_fused_decode_qrope_kernel")
+    assert fj_kernel.plan_engine(SimpleNamespace(twopass_plan=None, device=torch.device("cpu"))) == "reference_cpu"
+
+
+def test_handle_shares_one_absorbed_core_across_layers_of_a_group():
+    from helpers import make_rope
+
+    from flashjolt.integration import CompressedCacheConfig, CompressedKVCache
+
+    cache = CompressedKVCache(
+        CompressedCacheConfig(target_compression_ratio=2.0, grouping="adaptive"), model=None, attach=False
+    )
+    g = torch.Generator().manual_seed(0)
+    for i in range(2):
+        cache.inject_prefill_layer(i, torch.randn(1, 2, 48, 32, generator=g), torch.randn(1, 2, 48, 32, generator=g))
+    cos, sin = make_rope(48, 32)
+    cache.inject_prefill_cos_sin(cos[None], sin[None])
+    cache.force_compress()
+    a, b = cache.flashjolt_factor_handle(0), cache.flashjolt_factor_handle(1)
+    assert a.tucker_k.absorbed is b.tucker_k.absorbed
+    assert a.tucker_k.absorbed.shape == (2, 2, a.tucker_k.token_rank, 32)
+    cache.reset()
+    assert not cache._absorbed_k
+
+
+def test_absorbed_core_equals_core_times_feature_factor():
+    from helpers import make_tucker
+
+    g = torch.Generator().manual_seed(0)
+    t = make_tucker(3, 2, 10, 16, 4, 6, g)
+    expected = torch.stack([
+        torch.stack([t.core[s, h] @ t.feature_factor.T for h in range(2)]) for s in range(3)
+    ])
+    torch.testing.assert_close(t.absorbed_core(), expected)
 
 
 def test_dispatch_kwargs_default_to_auto_and_exact_int8x3(monkeypatch):
