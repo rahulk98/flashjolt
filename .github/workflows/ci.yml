@@ -1,6 +1,3 @@
-# FlashJoLT CPU CI: focused test suite + wheel-build boundary check.
-# No GPU, no model downloads, no network fetches during tests (model/GPU
-# tests self-skip via skipif / FLASHJOLT_TEST_MODEL_DIR contracts).
 name: ci
 
 on:
@@ -31,17 +28,30 @@ jobs:
           python-version: "3.12"
       - name: Build wheel
         run: pip install build && python -m build
-      - name: Fresh-venv boundary check (no transformers / triton)
+      - name: Verify wheel contents and bare-import boundary
         run: |
+          python - <<'EOF'
+          import glob, zipfile
+          wheels = glob.glob("dist/flashjolt-*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          assert "flashjolt/kernels/flashjolt_sm80.cu" in names
+          EOF
           python -m venv /tmp/fj-venv
           /tmp/fj-venv/bin/pip install --quiet dist/flashjolt-*.whl
           /tmp/fj-venv/bin/python - <<'EOF'
           import flashjolt
           import flashjolt.kernels
+          import flashjolt.kernels.sm80
+          import flashjolt.kernels.twopass
+          import flashjolt.kernels.runtime_plan
+          import flashjolt.kernels.store
+          import flashjolt.kernels.rebuild
           flashjolt.JoltConfig(target_compression_ratio=4.0)
           assert callable(flashjolt.generate)
           from flashjolt.integration import CompressedKVCache
           from flashjolt.cli import main
-          print("bare-import boundary OK (no transformers/triton)")
+          assert callable(main)
           EOF
           /tmp/fj-venv/bin/flashjolt --help >/dev/null

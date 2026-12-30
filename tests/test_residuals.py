@@ -1,9 +1,3 @@
-"""Sanity tests for the residual encoder.
-
-Run: pytest tests/test_residuals.py
-The bar is intentionally weak (rel_err < 1.0): a residual encoder that destroys
-more energy than it stores is strictly worse than `none` and should not exist.
-"""
 from __future__ import annotations
 
 import torch
@@ -31,11 +25,10 @@ def _heavy_tail_residual(shape: tuple[int, ...], seed: int = 0) -> torch.Tensor:
 
 
 def test_default_4bit_round_trip_under_threshold() -> None:
-    """Default config is 4-bit; verify it actually compresses without destroying signal."""
     shape = (8, 512, 128)
     for label, E in [("gaussian", _gaussian_residual(shape)),
                      ("heavy_tail", _heavy_tail_residual(shape))]:
-        enc = JLRotatedResidual(seed=0)  # default bits=4
+        enc = JLRotatedResidual(seed=0)
         decoded = enc.decode(enc.encode(E))
         assert decoded.shape == E.shape
         err = _rel_err(E, decoded)
@@ -44,7 +37,6 @@ def test_default_4bit_round_trip_under_threshold() -> None:
 
 
 def test_bits_param_still_works_for_internal_callers() -> None:
-    """The encoder ctor still accepts bits ∈ {2, 4, 8} for the future joint allocator."""
     E = _gaussian_residual((8, 512, 128), seed=1)
     errs = {}
     for bits in (2, 4, 8):

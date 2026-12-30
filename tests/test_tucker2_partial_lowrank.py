@@ -1,28 +1,3 @@
-"""Tests for `Tucker2PartialMode2LowRank` (the production speedup variant).
-
-Run: pytest tests/test_tucker2_partial_lowrank.py
-
-Verifies the lib-level invariants that make ``tucker_joint_fast`` safe as a
-drop-in replacement for ``tucker_jl_joint``:
-
-1. ``fit`` and ``hosvd_singular_values`` return the same shapes / dtypes as
-   the production ``Tucker2Partial`` baseline.
-2. The mode-2 singular-value vector returned by ``hosvd_singular_values``
-   carries a tail-mass synthetic residual entry whose squared value matches
-   ``||X||_F^2 - sum(S[:q_cap]^2)`` (the correctness lemma in the class
-   docstring). Without this the joint rank-and-bits allocator treats the
-   cap as exact rank and overshoots compression.
-3. Reconstruction footprint (bytes) at matching ranks is identical to the
-   exact baseline (same Tucker+JL storage format).
-4. Reconstruction error at small synthetic ranks stays within a small
-   tolerance band of the exact baseline. q32 is allowed to be modestly
-   worse than the exact path; we just bound the K-error delta so a
-   regression in the tail-mass accounting or in the cache-reuse path is
-   caught.
-5. ``max_ranks`` caps mode-2 at ``q_cap``.
-6. ``resolve_q_cap`` follows the R<=4 / R>=5 production policy.
-"""
-
 from __future__ import annotations
 
 import torch
@@ -34,7 +9,6 @@ from flashjolt.integration.config import CompressedCacheConfig
 
 def _make_tensor(seed: int = 0) -> torch.Tensor:
     g = torch.Generator().manual_seed(seed)
-    # Shape matches a small Tucker group: (|L_g|, n_h, T, d_h).
     return torch.randn(2, 4, 256, 64, generator=g, dtype=torch.float32)
 
 
@@ -56,13 +30,11 @@ def test_tail_mass_matches_omitted_frobenius() -> None:
     decomp = Tucker2PartialMode2LowRank(q_cap=32)
     sigs = decomp.hosvd_singular_values(X)
     S2 = sigs[2]
-    # Last entry is the synthetic residual.
     cap = decomp.q_cap
     assert S2.shape[0] == cap + 1
     residual_sq = float(S2[-1].to(torch.float64) ** 2)
     head_sq = float((S2[:-1].to(torch.float64) ** 2).sum())
     expected = float(torch.linalg.vector_norm(X).to(torch.float64) ** 2)
-    # head + tail = ||X||_F^2 (up to floating-point and randomized-SVD slack).
     err = abs(head_sq + residual_sq - expected) / expected
     assert err < 1e-3, f"tail-mass invariant violated: rel err {err:.3e}"
 
@@ -76,12 +48,6 @@ def test_footprint_bytes_identical_at_same_ranks() -> None:
 
 
 def test_reconstruction_error_within_band() -> None:
-    """q32 stays within a small relative-K-error delta of the exact path at
-    small ranks. Loose bound: the production ratio sweep at R<=4 shows
-    delta at most about +0.024 absolute; the synthetic test cell is even
-    smaller, so a 0.05 absolute bound is comfortable but still catches
-    regressions in the tail-mass or cache-reuse paths.
-    """
     X = _make_tensor(seed=3)
     ranks = (X.shape[0], X.shape[1], 16, 16)
     norm_X = float(torch.linalg.vector_norm(X))
@@ -98,9 +64,6 @@ def test_reconstruction_error_within_band() -> None:
 
 
 def test_alloc_then_fit_reuses_mode2_basis() -> None:
-    """``fit`` after ``hosvd_singular_values`` must consume the cached U2
-    so we do not pay two randomized SVDs per group at runtime.
-    """
     X = _make_tensor(seed=4)
     decomp = Tucker2PartialMode2LowRank(q_cap=32)
     _ = decomp.hosvd_singular_values(X)
@@ -116,47 +79,33 @@ def test_max_ranks_caps_mode2_at_q_cap() -> None:
     shape = (2, 4, 1024, 128)
     ranks = decomp.max_ranks(shape)
     assert ranks[2] == 32
-    # Pinned modes unchanged.
     assert ranks[0] == 2
     assert ranks[1] == 4
-    # Mode 3 not capped by this class.
     assert ranks[3] == 128
 
 
 def test_resolve_q_cap_policy() -> None:
-    # Auto policy (no seq_len -> constant fallback): <= 4 -> 32, >= 5 -> 64.
     assert resolve_q_cap(2.0) == 32
     assert resolve_q_cap(3.0) == 32
     assert resolve_q_cap(4.0) == 32
     assert resolve_q_cap(5.0) == 64
     assert resolve_q_cap(8.0) == 64
-    # Explicit override wins.
     assert resolve_q_cap(2.0, override=128) == 128
     assert resolve_q_cap(10.0, override=16) == 16
 
 
 def test_resolve_q_cap_legacy_positional_override() -> None:
-    """The 2nd positional arg is ``override`` (the original signature), so the
-    legacy ``resolve_q_cap(ratio, cap)`` form is preserved and an explicit cap
-    is never silently reinterpreted as ``seq_len`` (codex P2, 2026-06-10).
-    ``seq_len`` is keyword-only.
-    """
     assert resolve_q_cap(2.0, 128) == 128
     assert resolve_q_cap(8.0, 16) == 16
-    # seq_len cannot be passed positionally (would shadow override otherwise).
     raised = False
     try:
-        resolve_q_cap(2.0, 32, 2048)  # type: ignore[misc]
+        resolve_q_cap(2.0, 32, 2048)
     except TypeError:
         raised = True
     assert raised, "seq_len must be keyword-only"
 
 
 def test_resolve_q_cap_backward_compatible_small_T() -> None:
-    """T-aware policy must equal the old constant policy for T <= 1024 so every
-    validated T in {512, 1024} result stands unchanged (q_alpha = ceil(T/32)
-    <= 32 there, so the q_min floor dominates).
-    """
     for T in (256, 512, 1024):
         assert resolve_q_cap(2.0, seq_len=T) == 32, T
         assert resolve_q_cap(4.0, seq_len=T) == 32, T
@@ -165,12 +114,9 @@ def test_resolve_q_cap_backward_compatible_small_T() -> None:
 
 
 def test_resolve_q_cap_t_aware_growth() -> None:
-    """alpha = 1/32: q_alpha = ceil(T/32). Pinned so q_cap=32 at T=1024."""
-    # R <= 4 floor = 32, dominated by q_alpha once T > 1024.
     assert resolve_q_cap(2.0, seq_len=2048) == 64
     assert resolve_q_cap(2.0, seq_len=4096) == 128
     assert resolve_q_cap(2.0, seq_len=8192) == 256
-    # R >= 5 floor = 64; q_alpha overtakes it at T > 2048.
     assert resolve_q_cap(8.0, seq_len=2048) == 64
     assert resolve_q_cap(8.0, seq_len=4096) == 128
     assert resolve_q_cap(8.0, seq_len=8192) == 256
@@ -185,9 +131,6 @@ def test_resolve_q_cap_monotonic_in_T() -> None:
 
 
 def test_resolve_q_cap_hard_max() -> None:
-    """QCAP_HARD_MAX guards the speedup: no binding through T=16384, clipped
-    beyond.
-    """
     assert resolve_q_cap(2.0, seq_len=16384) == 512
     assert resolve_q_cap(2.0, seq_len=32768) == 512
     assert resolve_q_cap(2.0, seq_len=1_000_000) == 512
@@ -199,10 +142,6 @@ def test_resolve_q_cap_override_wins_over_T() -> None:
 
 
 def test_config_bytes_budget_lowrank_requires_qcap() -> None:
-    """Bytes-budget + lowrank + no q_cap must error at config time, not at
-    compress time (codex review 2026-05-21 'med' finding). The R-keyed
-    auto-policy needs a target ratio; bytes mode provides none.
-    """
     raised = False
     try:
         CompressedCacheConfig(
@@ -217,9 +156,6 @@ def test_config_bytes_budget_lowrank_requires_qcap() -> None:
 
 
 def test_config_bytes_budget_lowrank_with_explicit_qcap_ok() -> None:
-    """Bytes budget is allowed with an explicit q_cap override (no auto
-    policy involved).
-    """
     cfg = CompressedCacheConfig(
         target_compression_ratio=None,
         memory_budget_bytes=1024 * 1024,
@@ -232,9 +168,6 @@ def test_config_bytes_budget_lowrank_with_explicit_qcap_ok() -> None:
 
 
 def test_config_ratio_budget_lowrank_default_qcap_ok() -> None:
-    """Ratio budget + None q_cap is the production default and must not
-    error (auto-policy keyed off the ratio resolves at compress time).
-    """
     cfg = CompressedCacheConfig(
         target_compression_ratio=4.0,
         decomposition="tucker2_partial_lowrank",
@@ -244,11 +177,6 @@ def test_config_ratio_budget_lowrank_default_qcap_ok() -> None:
 
 
 def test_mode3_gram_singvals_match_exact() -> None:
-    """The Gram-eigh mode-3 spectrum must match exact svdvals: same length,
-    same values (well within fp32 noise for the well-conditioned mode-3
-    spectra this class targets), and total energy equal to ||X||_F^2 by the
-    trace identity.
-    """
     X = _make_tensor(seed=5)
     gram = Tucker2PartialMode2LowRank(q_cap=32, mode3_gram=True)
     exact = Tucker2PartialMode2LowRank(q_cap=32, mode3_gram=False)
@@ -268,10 +196,6 @@ def test_mode3_gram_singvals_match_exact() -> None:
 
 
 def test_mode3_gram_fit_matches_exact_svd_fit() -> None:
-    """Reconstruction error with the Gram mode-3 factor must match the exact
-    mode-3 SVD factor (same dominant subspace). Identical RNG seed pins the
-    randomized mode-2 projection so the comparison isolates mode 3.
-    """
     X = _make_tensor(seed=6)
     ranks = (X.shape[0], X.shape[1], 16, 16)
     norm_X = float(torch.linalg.vector_norm(X))
@@ -289,9 +213,6 @@ def test_mode3_gram_fit_matches_exact_svd_fit() -> None:
 
 
 def test_mode3_gram_singvals_length_on_degenerate_shape() -> None:
-    """When d_h exceeds the product of the other modes the exact svdvals
-    vector is shorter than d_h; the Gram path must trim to the same length.
-    """
     g = torch.Generator().manual_seed(7)
     X = torch.randn(1, 1, 2, 64, generator=g, dtype=torch.float32)
     gram = Tucker2PartialMode2LowRank(q_cap=32, mode3_gram=True)

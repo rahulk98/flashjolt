@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flashjolt"
-version = "0.1.0"
-description = "JoLT KV-cache compression (Tucker2 + JL-rotated residual) with FlashJoLT fused decode attention for HuggingFace LLMs"
+version = "0.2.0"
+description = "JoLT KV-cache compression (Tucker2 + JL-rotated residual) with FlashJoLT fused CUDA/Triton decode attention for HuggingFace LLMs"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { file = "LICENSE" }
@@ -16,9 +16,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Upper bound on transformers exists because the fused adapter's attention-signature
-# check is validated against transformers 5.5.4; the dense (non-fused) path is expected
-# to keep working beyond 5.6, but that has not been re-validated yet.
 hf = ["transformers>=5.5,<5.6", "accelerate>=1.0"]
 fused = ["triton>=3.0; sys_platform == 'linux'"]
 dev = ["pytest>=8"]

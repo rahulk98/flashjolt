@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from math import inf, prod
+
 import torch
 
 from ..decompositions.base import Decomposition
@@ -8,75 +10,43 @@ from .base import BudgetSpec
 from .memory import mem_original, mem_tucker4d_compressed
 
 _BIT_CHOICES: tuple[int, ...] = (0, 2, 4, 8)
+DEFAULT_BIT_MENU: tuple[int, ...] = (2, 4, 8)
+_ROUNDING_MARGIN = 1e-12
+_EPS2_CACHE: dict[tuple, dict[int, float]] = {}
 
 
-def _bytes_for_rank(
-    ranks: list[int],
-    mode: int,
-    r_new: int,
-    dims: tuple[int, ...],
-    dtype_bytes: int,
-) -> int:
-    trial = list(ranks)
-    trial[mode] = r_new
-    return mem_tucker4d_compressed(tuple(trial), dims, dtype_bytes)
-
-
-def _greedy_ranks_for_group(
+def _greedy_ranks_on_floats(
     lam: float,
-    sigmas: list[torch.Tensor],
+    sigma_sq: list[list[float]],
     dims: tuple[int, ...],
     max_ranks: tuple[int, ...],
     active_modes: tuple[int, ...],
     dtype_bytes: int,
-) -> list[int]:
-    """Per-group rank greedy. Accept r→r+1 at mode m iff σ²[r] > lam·Δbytes_tucker.
-
-    Pinned modes (not in active_modes) start at max rank — i.e. uncompressed
-    along that axis. Active modes start at 1 and grow until no marginal move is
-    profitable at the current λ.
-    """
-    n_modes = len(sigmas)
+) -> tuple[list[int], float, float]:
     ranks = [
         int(max_ranks[m]) if m not in active_modes else 1
-        for m in range(n_modes)
+        for m in range(len(sigma_sq))
     ]
+    lam_lo, lam_hi = 0.0, inf
     improved = True
     while improved:
         improved = False
         for m in active_modes:
-            if ranks[m] >= max_ranks[m]:
-                continue
-            sigma = sigmas[m]
             idx = ranks[m]
-            if idx >= sigma.numel():
+            if idx >= max_ranks[m] or idx >= len(sigma_sq[m]):
                 continue
-            delta_err = float(sigma[idx] ** 2)
-            cur_b = mem_tucker4d_compressed(tuple(ranks), dims, dtype_bytes)
-            new_b = _bytes_for_rank(ranks, m, ranks[m] + 1, dims, dtype_bytes)
-            delta_bytes = new_b - cur_b
-            if delta_bytes <= 0:
-                continue
+            delta_err = sigma_sq[m][idx]
+            delta_bytes = (prod(ranks) // idx + dims[m]) * dtype_bytes
             if delta_err > lam * delta_bytes:
                 ranks[m] += 1
                 improved = True
-    return ranks
+                lam_hi = min(lam_hi, delta_err / delta_bytes)
+            else:
+                lam_lo = max(lam_lo, delta_err / delta_bytes)
+    return ranks, lam_lo * (1 + _ROUNDING_MARGIN), lam_hi * (1 - _ROUNDING_MARGIN)
 
 
 class JointTuckerJLAllocator:
-    """Joint Lagrangian over Tucker ranks AND JL residual bits per group.
-
-    The existing two-stage flow (rank allocation, then a separate greedy
-    residual-group selection) cannot trade Tucker bytes against residual
-    bytes. This allocator does both in one bisection.
-
-    Per-group decision: ranks r and bits b ∈ {0, 2, 4, 8}. Error model is
-    err²(r, b) ≈ ε²(b) · Tucker_tail(r) where ε²(b) is the JL encoder's
-    relative MSE at b bits — calibrated empirically per last-dim on a
-    Gaussian round-trip (clipping/quantisation tradeoff in JL with amax
-    scaling depends on dim).
-    """
-
     def __init__(
         self,
         max_outer: int = 50,
@@ -88,21 +58,26 @@ class JointTuckerJLAllocator:
         force_bits: int | None = None,
         uniform_rank: bool = False,
         couple_kv: bool = True,
+        max_token_rank: int | None = None,
+        force_bits_kv: tuple[int, int] | None = None,
+        bit_menu: tuple[int, ...] = DEFAULT_BIT_MENU,
     ):
-        # Phase-4 ablation knobs (all default-off -> production path is
-        # byte-identical to the original concatenated single-lambda solve;
-        # test_phase4_allocator_knobs enforces this):
-        #   force_bits   bit-grid ablation: pin every group to one JL
-        #                bit-width instead of searching {0,2,4,8}.
-        #   uniform_rank A5: share one active-mode rank profile across all
-        #                groups instead of per-group greedy ranks.
-        #   couple_kv    A1 greedy: when False, allocate K and V with
-        #                separate lambdas (independent solves) instead of one
-        #                shared lambda over the concatenated K+V groups.
         if force_bits is not None and force_bits not in _BIT_CHOICES:
             raise ValueError(
                 f"force_bits must be one of {_BIT_CHOICES}, got {force_bits}"
             )
+        if force_bits_kv is not None and (
+            force_bits is not None
+            or uniform_rank
+            or not couple_kv
+            or not set(force_bits_kv) <= set(_BIT_CHOICES)
+        ):
+            raise ValueError(
+                f"force_bits_kv needs bits in {_BIT_CHOICES} and the coupled "
+                f"per-group solve, got {force_bits_kv}"
+            )
+        if not bit_menu or not set(bit_menu) <= set(_BIT_CHOICES):
+            raise ValueError(f"bit_menu must be non-empty and within {_BIT_CHOICES}, got {bit_menu}")
         self.max_outer = max_outer
         self.tol_frac = tol_frac
         self.active_modes = active_modes
@@ -111,8 +86,14 @@ class JointTuckerJLAllocator:
         self.force_bits = force_bits
         self.uniform_rank = uniform_rank
         self.couple_kv = couple_kv
+        self.max_token_rank = max_token_rank
+        self.force_bits_kv = force_bits_kv
+        self.bit_menu = bit_menu
+        self._n_k: int | None = None
         self._eps2_cache: dict[int, dict[int, float]] = {}
         self._enc_cache: dict[int, JLRotatedResidual] = {}
+        self._sigma_sq: list[list[list[float]]] = []
+        self._greedy_memo: dict[tuple[int, int], list[tuple]] = {}
 
     def _encoder(self, bits: int) -> JLRotatedResidual:
         enc = self._enc_cache.get(bits)
@@ -125,6 +106,14 @@ class JointTuckerJLAllocator:
         cached = self._eps2_cache.get(last_dim)
         if cached is not None:
             return cached
+        codecs = tuple(
+            (b, None if self._encoder(b).levels is None else tuple(self._encoder(b).levels)) for b in (2, 4, 8)
+        )
+        key = (type(self).__qualname__, int(last_dim), int(self.residual_seed), int(self.calibration_n), codecs)
+        shared = _EPS2_CACHE.get(key)
+        if shared is not None:
+            self._eps2_cache[last_dim] = shared
+            return shared
         gen = torch.Generator(device="cpu").manual_seed(self.residual_seed + 1)
         n = self.calibration_n
         E = torch.randn(n, n, last_dim, generator=gen, dtype=torch.float32)
@@ -135,6 +124,7 @@ class JointTuckerJLAllocator:
             E_hat = enc.decode(enc.encode(E))
             num = float(((E - E_hat) ** 2).sum())
             eps2[b] = num / max(denom, 1e-12)
+        _EPS2_CACHE[key] = eps2
         self._eps2_cache[last_dim] = eps2
         return eps2
 
@@ -157,6 +147,11 @@ class JointTuckerJLAllocator:
                 tot += float((s[r:] ** 2).sum())
         return tot
 
+    def _bit_choices(self, g: int) -> tuple[int, ...]:
+        if self.force_bits_kv is not None:
+            return (self.force_bits_kv[int(g >= self._n_k)],)
+        return self.bit_menu if self.force_bits is None else (self.force_bits,)
+
     def _solve_inner_joint(
         self,
         lam: float,
@@ -174,19 +169,26 @@ class JointTuckerJLAllocator:
             max_r = per_group_max[g]
             eps2 = per_group_eps2[g]
             best: tuple[float, list[int], int] | None = None
-            bit_choices = (
-                _BIT_CHOICES if self.force_bits is None else (self.force_bits,)
-            )
-            for b in bit_choices:
+            for b in self._bit_choices(g):
                 eps = eps2[b]
                 lam_eff = lam / max(eps, 1e-12)
-                ranks_b = _greedy_ranks_for_group(
-                    lam_eff, sigmas, dims, max_r, self.active_modes, dtype_bytes
-                )
-                tail = self._tail_energy(sigmas, ranks_b, self.active_modes)
-                tucker_b = mem_tucker4d_compressed(tuple(ranks_b), dims, dtype_bytes)
-                jl_b = self._residual_bytes(b, dims)
-                L = eps * tail + lam * (tucker_b + jl_b)
+                memo = self._greedy_memo.setdefault((g, b), [])
+                hit = next((e for e in memo if e[0] <= lam_eff <= e[1]), None)
+                if hit is None:
+                    ranks_b, lam_lo, lam_hi = _greedy_ranks_on_floats(
+                        lam_eff, self._sigma_sq[g], dims, max_r, self.active_modes, dtype_bytes
+                    )
+                    hit = (
+                        lam_lo,
+                        lam_hi,
+                        ranks_b,
+                        self._tail_energy(sigmas, ranks_b, self.active_modes),
+                        mem_tucker4d_compressed(tuple(ranks_b), dims, dtype_bytes)
+                        + self._residual_bytes(b, dims),
+                    )
+                    memo.append(hit)
+                _, _, ranks_b, tail, total_b = hit
+                L = eps * tail + lam * total_b
                 if best is None or L < best[0]:
                     best = (L, ranks_b, b)
             assert best is not None
@@ -197,9 +199,6 @@ class JointTuckerJLAllocator:
     def _group_ranks_from_shared(
         self, shared: dict[int, int], max_ranks: tuple[int, ...]
     ) -> list[int]:
-        """Expand a shared active-mode rank dict into a full per-group rank
-        tuple: pinned modes (not in active_modes) at this group's max,
-        active modes at the shared level clamped to this group's max."""
         return [
             int(max_ranks[m])
             if m not in self.active_modes
@@ -216,22 +215,8 @@ class JointTuckerJLAllocator:
         per_group_eps2: list[dict[int, float]],
         dtype_bytes: int,
     ) -> tuple[list[list[int]], list[int]]:
-        """A5 uniform-rank inner solve.
-
-        One active-mode rank level is shared across every group (instead of
-        the per-group greedy in ``_solve_inner_joint``). Ranks are grown by a
-        GLOBAL greedy on the rank-only tail: accept a +1 on active mode m iff
-        the summed marginal sigma^2[r] across all groups exceeds lambda times
-        the summed byte delta across all groups. Pinned modes stay at each
-        group's max (as in production). Bits are then chosen per group given
-        the shared ranks (same bit search / ``force_bits`` path as the joint
-        solve), so the only thing that differs from the per-group joint arm is
-        the rank profile.
-        """
         n_groups = len(per_group_sigmas)
         active = self.active_modes
-        # Shared rank level per active mode, clamped to the smallest per-group
-        # max so it is valid for every group.
         min_max = {
             m: min(int(per_group_max[g][m]) for g in range(n_groups))
             for m in active
@@ -266,9 +251,7 @@ class JointTuckerJLAllocator:
                     shared[m] += 1
                     improved = True
 
-        bit_choices = (
-            _BIT_CHOICES if self.force_bits is None else (self.force_bits,)
-        )
+        bit_choices = self._bit_choices(0)
         all_ranks: list[list[int]] = []
         all_bits: list[int] = []
         for g in range(n_groups):
@@ -299,31 +282,52 @@ class JointTuckerJLAllocator:
 
         per_group_dims = [tuple(int(s) for s in g.shape) for g in groups]
         per_group_max = [decomposition.max_ranks(d) for d in per_group_dims]
+        if self.max_token_rank is not None:
+            per_group_max = [
+                tuple(
+                    m[i] if i != 2 else min(m[2], self.max_token_rank)
+                    for i in range(len(m))
+                )
+                for m in per_group_max
+            ]
         per_group_sigmas_raw = [
             [s.detach().cpu() for s in decomposition.hosvd_singular_values(g)]
             for g in groups
         ]
-        # Mode-k Frobenius property: Σᵢ σ_{g,m}[i]² = ||X_g||²_F for any mode m.
         per_group_norms = [float((sigs[0] ** 2).sum()) ** 0.5 for sigs in per_group_sigmas_raw]
         per_group_sigmas = [
             [s / max(norm, 1e-12) for s in sigs]
             for sigs, norm in zip(per_group_sigmas_raw, per_group_norms)
         ]
-        # Calibrate ε²(b) per last-dim. In practice d_h is constant across groups
-        # for a given model so this is one cache key.
+        self._sigma_sq = [[(s ** 2).tolist() for s in sigs] for sigs in per_group_sigmas]
+        self._greedy_memo = {}
         per_group_eps2 = [self._calibrate_eps2(d[-1]) for d in per_group_dims]
 
         total_original_bytes = sum(mem_original(d, dtype_bytes) for d in per_group_dims)
         if budget.mode == "ratio":
             target_bytes = int(total_original_bytes / budget.value)
-        else:
+        elif budget.mode == "bytes":
             target_bytes = int(budget.value)
+        else:
+            target_bytes = None
+            full_energy = sum(
+                sum(float((s ** 2).sum()) for s in sigs) / max(1, len(sigs))
+                for sigs in per_group_sigmas
+            )
+            target_resid = (float(budget.value) ** 2) * full_energy
 
         def total_bytes_for(ranks_list: list[list[int]], bits_list: list[int]) -> int:
             tot = 0
             for g in range(len(groups)):
                 tot += mem_tucker4d_compressed(tuple(ranks_list[g]), per_group_dims[g], dtype_bytes)
                 tot += self._residual_bytes(bits_list[g], per_group_dims[g])
+            return tot
+
+        def residual_energy_for(ranks_list: list[list[int]], bits_list: list[int]) -> float:
+            tot = 0.0
+            for g in range(len(groups)):
+                tail = self._tail_energy(per_group_sigmas[g], ranks_list[g], self.active_modes)
+                tot += per_group_eps2[g][bits_list[g]] * tail
             return tot
 
         all_sigmas = torch.cat([s.flatten() for sigs in per_group_sigmas for s in sigs])
@@ -335,28 +339,59 @@ class JointTuckerJLAllocator:
             if self.uniform_rank
             else self._solve_inner_joint
         )
-        best: tuple[list[list[int]], list[int]] | None = None
-        for _ in range(self.max_outer):
-            mid = (lo * hi) ** 0.5
-            ranks_list, bits_list = inner(
-                mid,
+
+        def solve(lam: float) -> tuple[list[list[int]], list[int]]:
+            return inner(
+                lam,
                 per_group_sigmas,
                 per_group_dims,
                 per_group_max,
                 per_group_eps2,
                 dtype_bytes,
             )
-            cur = total_bytes_for(ranks_list, bits_list)
-            if abs(cur - target_bytes) <= self.tol_frac * target_bytes:
-                best = (ranks_list, bits_list)
-                break
-            if cur > target_bytes:
-                lo = mid  # too many bytes -> raise lambda
-            else:
-                hi = mid
-            best = (ranks_list, bits_list)
 
-        assert best is not None
+        best: tuple[list[list[int]], list[int]] | None = None
+        best_key = None
+        for _ in range(self.max_outer):
+            mid = (lo * hi) ** 0.5
+            ranks_list, bits_list = solve(mid)
+            cur = total_bytes_for(ranks_list, bits_list)
+            if target_bytes is not None:
+                feasible = cur <= target_bytes
+                key = -cur
+                in_tol = target_bytes * (1 - self.tol_frac) <= cur
+                if not feasible:
+                    lo = mid
+                else:
+                    hi = mid
+            else:
+                resid = residual_energy_for(ranks_list, bits_list)
+                feasible = resid <= target_resid
+                key = cur
+                in_tol = target_resid * (1 - self.tol_frac) <= resid
+                if not feasible:
+                    hi = mid
+                else:
+                    lo = mid
+            if feasible:
+                if best_key is None or key < best_key:
+                    best, best_key = (ranks_list, bits_list), key
+                if in_tol:
+                    break
+
+        if best is None:
+            ranks_list, bits_list = solve(1e30 if target_bytes is not None else 1e-30)
+            if target_bytes is not None:
+                ok = total_bytes_for(ranks_list, bits_list) <= target_bytes
+            else:
+                ok = residual_energy_for(ranks_list, bits_list) <= target_resid
+            if not ok:
+                raise ValueError(
+                    "Budget infeasible: even the "
+                    + ("minimum-rank" if target_bytes is not None else "maximum-rank")
+                    + " allocation violates the target"
+                )
+            best = (ranks_list, bits_list)
         ranks_out = [tuple(int(r) for r in best[0][g]) for g in range(len(groups))]
         bits_out = [int(b) for b in best[1]]
         return ranks_out, bits_out
@@ -388,13 +423,6 @@ class JointTuckerJLAllocator:
         decomposition: Decomposition,
     ) -> tuple[list[tuple[int, ...]], list[tuple[int, ...]], list[int], list[int]]:
         if not self.couple_kv:
-            # A1 greedy arm: allocate K and V independently (separate
-            # lambdas) instead of sharing one lambda over the concatenated
-            # groups. Preserve the total-budget contract per BudgetSpec mode:
-            #   ratio  -> per-tensor scale-invariant; K and V have equal
-            #             original bytes so the same ratio on each == the
-            #             combined ratio (value unchanged).
-            #   bytes  -> split the absolute byte budget 50/50 across K and V.
             if budget.mode == "bytes":
                 side_budget = BudgetSpec(
                     mode="bytes",
@@ -406,6 +434,6 @@ class JointTuckerJLAllocator:
             ranks_k, bits_k = self._run_joint(k_groups, side_budget, decomposition)
             ranks_v, bits_v = self._run_joint(v_groups, side_budget, decomposition)
             return ranks_k, ranks_v, bits_k, bits_v
-        n_k = len(k_groups)
+        n_k = self._n_k = len(k_groups)
         ranks, bits = self._run_joint(k_groups + v_groups, budget, decomposition)
         return ranks[:n_k], ranks[n_k:], bits[:n_k], bits[n_k:]

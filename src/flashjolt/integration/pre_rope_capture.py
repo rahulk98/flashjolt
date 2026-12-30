@@ -1,25 +1,3 @@
-"""Pre-RoPE K and (cos, sin) capture for live model generation.
-
-Reuses the patterns from `kv_extraction/hooks.py:KVExtractor` but scoped to
-the lifetime of a `CompressedKVCache`. Two pieces:
-
-  1. forward_hook on each attention layer to capture pre-RoPE K
-     (shape: (B, n_kv, T, d_h) after reshape) per layer per forward. On
-     QK-norm models (OLMoE-style) the hook sits on the layer's `k_norm`
-     submodule so the captured tensor is the POST-NORM key the model's own
-     cache holds; otherwise it sits on `k_proj` (dense path unchanged).
-     The k_norm hook only supports the OLMoE pattern (k_norm applied to the
-     FULL concatenated K width before reshape) and raises loudly on anything
-     else (e.g. Qwen3-style per-head, post-reshape 4-D k_norm).
-  2. monkey-patch on `apply_rotary_pos_emb` in the model's modeling module
-     to capture (cos, sin) per forward - needed to re-apply RoPE to
-     reconstructed pre-RoPE K at decode time.
-
-Both are installed at `attach()` and removed at `detach()`. Safe to call
-detach() multiple times. The patch tracks the original function so the
-module is restored on detach.
-"""
-
 from __future__ import annotations
 
 import importlib
@@ -36,39 +14,22 @@ def _get_attention_layers(model) -> list:
 
 
 def _key_norm_module(attn) -> torch.nn.Module | None:
-    """Return an attention layer's key-norm submodule, if it has one.
-
-    OLMoE-style QK-norm models expose this as `k_norm`, an RMSNorm applied to
-    the FULL k_proj output before reshape/RoPE. Returns None for models
-    without one (e.g. Mistral, LLaMA-2), which keeps the plain `k_proj`
-    capture path untouched.
-    """
     mod = getattr(attn, "k_norm", None)
     return mod if isinstance(mod, torch.nn.Module) else None
 
 
 class PreRoPECapture:
-    """Captures per-forward pre-RoPE K and cos/sin tensors.
-
-    The buffers are overwritten on every forward (including 1-token decode
-    steps) - consumers must `pop_*` what they need before the next forward.
-    """
 
     def __init__(self, model: "PreTrainedModel"):
         self.model = model
         self.attn_layers = _get_attention_layers(model)
-        # MHA models (e.g. LLaMA-2) may not define num_key_value_heads at all;
-        # fall back to num_attention_heads (every KV head is its own group).
-        self.num_kv_heads = int(getattr(model.config, "num_key_value_heads", None)
-                                or model.config.num_attention_heads)
+        self.num_kv_heads = getattr(model.config, "num_key_value_heads", None) or model.config.num_attention_heads
         head_dim = getattr(model.config, "head_dim", None)
         if head_dim is None:
             head_dim = model.config.hidden_size // model.config.num_attention_heads
         self.head_dim = head_dim
-        # Optional OLMoE post-k_norm clamp.
         self._clip_qkv = getattr(model.config, "clip_qkv", None)
 
-        # Layer 0 represents the shared attention architecture.
         self.has_key_norm = bool(self.attn_layers) and _key_norm_module(self.attn_layers[0]) is not None
 
         self._k_pre_rope: dict[int, torch.Tensor] = {}
@@ -77,20 +38,35 @@ class PreRoPECapture:
         self._rope_patch: tuple | None = None
 
     def _make_proj_hook(self, layer_idx: int):
+        expected_width = self.num_kv_heads * self.head_dim
+
         def hook_fn(_module, _inputs, output: torch.Tensor):
-            bsz, seq_len, _ = output.shape
-            t = output.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+            if output.ndim == 3:
+                bsz, seq_len, width = output.shape
+            elif output.ndim == 2:
+                bsz, width = 1, output.shape[1]
+                seq_len = output.shape[0]
+            else:
+                raise RuntimeError(
+                    f"k_proj hook: unexpected output rank {output.ndim} at "
+                    f"layer {layer_idx}: {tuple(output.shape)}"
+                )
+            if width != expected_width:
+                raise RuntimeError(
+                    f"k_proj hook: output width mismatch at layer {layer_idx}: "
+                    f"{tuple(output.shape)} (expected trailing dim "
+                    f"{expected_width} = num_kv_heads * head_dim)"
+                )
+            t = output.reshape(bsz, seq_len, self.num_kv_heads, self.head_dim)
             self._k_pre_rope[layer_idx] = t.transpose(1, 2).detach()
         return hook_fn
 
     def _make_key_norm_hook(self, layer_idx: int):
-        """Hook for models with a k_norm submodule (see module docstring)."""
         expected_width = self.num_kv_heads * self.head_dim
         clip_qkv = self._clip_qkv
 
         def hook_fn(_module, _inputs, output: torch.Tensor):
             shape = tuple(output.shape)
-            # Check rank before unpacking for a clear error on per-head norms.
             width = shape[-1] if len(shape) == 3 else None
             if width != expected_width:
                 raise RuntimeError(
@@ -121,7 +97,6 @@ class PreRoPECapture:
             return
 
         def wrapped(q, k, cos, sin, *args, **kwargs):
-            # cos/sin are identical across layers in a forward; capture once.
             if self._cos_sin is None:
                 self._cos_sin = (cos.detach(), sin.detach())
             return original(q, k, cos, sin, *args, **kwargs)
@@ -131,7 +106,7 @@ class PreRoPECapture:
 
     def attach(self) -> None:
         if self._hooks or self._rope_patch is not None:
-            return  # idempotent
+            return
         for i, attn in enumerate(self.attn_layers):
             key_norm = _key_norm_module(attn)
             if key_norm is not None:
@@ -156,7 +131,6 @@ class PreRoPECapture:
         self._cos_sin = None
 
     def begin_forward(self) -> None:
-        """Reset cos/sin so the next forward captures fresh values."""
         self._cos_sin = None
 
     def pop_pre_rope_k(self, layer_idx: int) -> torch.Tensor:
@@ -182,12 +156,6 @@ def apply_rope_to_k(
     sin: torch.Tensor,
     unsqueeze_dim: int = 1,
 ) -> torch.Tensor:
-    """K-only RoPE that matches HuggingFace LLaMA/Mistral's apply_rotary_pos_emb.
-
-    Shapes:
-        k: (B, n_kv, T, d_h)
-        cos/sin: (B, T, d_h)  -> unsqueezed to (B, 1, T, d_h)
-    """
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
     return (k * cos) + (rotate_half(k) * sin)

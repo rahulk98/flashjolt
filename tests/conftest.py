@@ -1,15 +1,3 @@
-"""Shared pytest fixtures for jolt_library/tests.
-
-Real-activation fixtures only -- this project's standing rule (inherited
-from the thesis repo) is that KV-compression code is NEVER tested on
-synthetic/random data. `real_local_kv` below extracts a FEW layers of REAL
-pre-RoPE K / V from one real short-prompt forward pass through whatever
-LLaMA-family model `FLASHJOLT_TEST_MODEL_DIR` points at, caches the (tiny)
-result to a local .pt file so later runs are instant, and `pytest.skip`s --
-never fabricates data, never downloads a model -- if no local model is
-configured.
-"""
-
 from __future__ import annotations
 
 import os
@@ -21,22 +9,11 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-# Shared CUDA/Triton gate: every test that exercises the real Triton kernel
-# skips on a machine with no GPU (e.g. this Mac dev box) and runs on orion.
-# One shared marker so every such test file gates on exactly the same
-# condition, imported rather than each file redefining its own copy.
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA/Triton; no GPU on this machine"
 )
 
 def local_model_dir() -> Path | None:
-    """`FLASHJOLT_TEST_MODEL_DIR` is this repo's convention for "a local HF
-    model checkout (config.json + *.safetensors) lives here" -- any
-    supported LLaMA-family model (LLaMA, Mistral, Qwen2), used AS the model
-    dir directly (no hardcoded subfolder name). Returns None -- never
-    downloads anything -- if the env var is unset or the directory has no
-    weights.
-    """
     env = os.environ.get("FLASHJOLT_TEST_MODEL_DIR")
     if not env:
         return None
@@ -45,15 +22,8 @@ def local_model_dir() -> Path | None:
 
 
 _FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "real_kv_small.pt"
-# Consecutive layers (not scattered indices): flashjolt's adaptive grouping
-# groups CONSECUTIVE layers, so a real (if tiny) multi-layer group is only
-# meaningful if the fixture layers are themselves consecutive.
 _FIXTURE_LAYERS = (0, 1, 2)
 
-# Real public-domain English prose (opening of Pride and Prejudice), not
-# fabricated/random text -- only the MODEL is what turns this into "real KV
-# activations"; the point of the "real caches only" rule is that the K/V
-# tensors come from an actual forward pass, not torch.randn.
 _FIXTURE_TEXT = (
     "It is a truth universally acknowledged, that a single man in possession "
     "of a good fortune, must be in want of a wife. However little known the "
@@ -68,9 +38,6 @@ _FIXTURE_TEXT = (
 
 
 def _build_real_kv_fixture(model_dir: Path) -> dict[int, dict[str, torch.Tensor]]:
-    """One real forward pass through the full model (T~128), keeping only
-    `_FIXTURE_LAYERS`' pre-RoPE K / V (float32, on CPU). Cached to
-    `_FIXTURE_PATH` so this only runs once across all test sessions."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from helpers import capture_prefill_kv
@@ -105,14 +72,6 @@ def _build_real_kv_fixture(model_dir: Path) -> dict[int, dict[str, torch.Tensor]
 
 @pytest.fixture(scope="session")
 def real_local_kv() -> dict[int, dict[str, torch.Tensor]]:
-    """A few layers of REAL pre-RoPE K / V, shape (n_kv, T~128, d_h) each,
-    float32, on CPU, from whatever LLaMA-family model
-    `FLASHJOLT_TEST_MODEL_DIR` points at.
-
-    Skips the test (does not fall back to synthetic data, and never
-    downloads a model) if `FLASHJOLT_TEST_MODEL_DIR` is unset or has no
-    local weights.
-    """
     if _FIXTURE_PATH.exists():
         data = torch.load(_FIXTURE_PATH, weights_only=False)
         return data["layers"]

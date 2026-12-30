@@ -1,23 +1,3 @@
-"""Tests for the k_norm-aware pre-RoPE K capture in `PreRoPECapture`
-(flashjolt/integration/pre_rope_capture.py).
-
-Background: OLMoE (and QK-norm models generally) apply an RMSNorm (`k_norm`)
-to the FULL k_proj output BEFORE reshape into heads and BEFORE RoPE. A
-forward hook on `k_proj` alone therefore captures the RAW pre-norm
-projection, which is not the key the model's cache actually holds.
-`PreRoPECapture` now hooks the attention layer's `k_norm` submodule instead
-(when present), so the captured tensor is post-k_norm, pre-reshape,
-pre-RoPE -- the tensor the deployed cache actually holds before RoPE is
-re-applied.
-
-No GPU, no model download: everything here is a tiny synthetic attention
-module (nn.Linear/nn.Parameter only), mirroring the pattern already used by
-tests/test_flashjolt_attention.py to drive `PreRoPECapture`'s real hooks and
-its module-level `apply_rotary_pos_emb` resolution trick.
-
-Run: .venv/bin/python -m pytest tests/test_pre_rope_capture_k_norm.py -v
-"""
-
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -28,12 +8,6 @@ import torch.nn as nn
 
 from flashjolt.integration.pre_rope_capture import PreRoPECapture
 
-# ------------------------------------------------------------ fake attention
-# Module-level `apply_rotary_pos_emb` / `rotate_half` so
-# `PreRoPECapture._install_rope_patch`'s `importlib.import_module(type(attn
-# ).__module__)` resolution finds them here, exactly as it would find the
-# real ones in modeling_olmoe.py.
-
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
     x1, x2 = x.chunk(2, dim=-1)
@@ -41,7 +15,6 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
-    """Matches OLMoE's real signature (no position_ids) and formula."""
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
     return (q * cos) + (rotate_half(q) * sin), (k * cos) + (rotate_half(k) * sin)
@@ -55,12 +28,6 @@ def _repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
 
 
 class _FakeKeyNorm(nn.Module):
-    """OLMoE-style RMSNorm on the FULL concatenated K width, applied BEFORE
-    reshape into heads. Weight is a non-identity scale (1.5, not 1.0) so
-    normalization visibly changes values -- otherwise a bug that skipped the
-    norm entirely could coincidentally still pass a "does it match k_norm's
-    output" assertion.
-    """
 
     def __init__(self, width: int, eps: float = 1e-5, scale: float = 1.5):
         super().__init__()
@@ -76,10 +43,6 @@ class _FakeKeyNorm(nn.Module):
 
 
 class _FakeBadKeyNorm(nn.Module):
-    """A key-norm that returns the WRONG width (per-head, not the full
-    n_kv*head_dim concatenated width) -- used only to prove the shape guard
-    in PreRoPECapture._make_key_norm_hook raises loudly instead of silently
-    mis-reshaping."""
 
     def __init__(self, head_dim: int):
         super().__init__()
@@ -90,19 +53,12 @@ class _FakeBadKeyNorm(nn.Module):
 
 
 class _FakePerHeadKeyNorm(nn.Module):
-    """A Qwen3-style PER-HEAD key-norm: applied AFTER the reshape into heads,
-    so it both receives and returns a 4-D (B, T, n_kv, head_dim) tensor.
-    Used to prove the shape guard rejects that rank with the documented
-    RuntimeError instead of dying on a 3-tuple unpack."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x
 
 
 class _FakePerHeadKeyNormAttention(nn.Module):
-    """Qwen3-shaped attention: `k_norm(k_proj(h).view(B, T, n_kv, d_h))`, i.e.
-    the norm sits AFTER the reshape and sees a 4-D tensor. Out of scope for
-    PreRoPECapture's k_norm hook; must fail loudly, not silently."""
 
     def __init__(self, hidden_size: int, n_kv: int, head_dim: int, layer_idx: int):
         super().__init__()
@@ -120,12 +76,6 @@ class _FakePerHeadKeyNormAttention(nn.Module):
 
 
 class _FakeKeyNormAttention(nn.Module):
-    """OLMoE-shaped attention: `key_states = k_norm(k_proj(hidden_states))`,
-    optional `clip_qkv` clamp AFTER k_norm/q_proj/v_proj but before reshape,
-    then reshape + RoPE. `q_norm_scale` is a plain mutable attribute (not a
-    parameter) standing in for a q_norm transform, applied to Q ONLY -- used
-    to confirm the captured K is independent of it.
-    """
 
     def __init__(
         self,
@@ -157,7 +107,6 @@ class _FakeKeyNormAttention(nn.Module):
         n_q = self.q_proj.out_features // self.head_dim
         n_kv = self.k_proj.out_features // self.head_dim
 
-        # OLMoE ordering: k_norm on the FULL k_proj output, before reshape.
         query_flat = self.q_proj(hidden_states) * self.q_norm_scale
         key_flat = self.k_norm(self.k_proj(hidden_states))
         value_flat = self.v_proj(hidden_states)
@@ -185,8 +134,6 @@ class _FakeKeyNormAttention(nn.Module):
 
 
 class _FakeDenseAttention(nn.Module):
-    """No k_norm at all -- the Mistral/LLaMA-2 shape: the regression target
-    for "dense models are byte-identical to before this change"."""
 
     def __init__(self, hidden_size: int, n_q: int, n_kv: int, head_dim: int, layer_idx: int):
         super().__init__()
@@ -263,9 +210,6 @@ def _rotary_table(seq_len: int, head_dim: int) -> tuple[torch.Tensor, torch.Tens
     return emb.cos().unsqueeze(0), emb.sin().unsqueeze(0)
 
 
-# --------------------------------------------------------------------- tests
-
-
 def test_has_key_norm_flag_detects_k_norm_submodule():
     model_kn, _ = _fake_key_norm_model(1, hidden_size=8, n_q=2, n_kv=2, head_dim=4)
     model_dense, _ = _fake_dense_model(1, hidden_size=8, n_q=2, n_kv=2, head_dim=4)
@@ -274,10 +218,6 @@ def test_has_key_norm_flag_detects_k_norm_submodule():
 
 
 def test_key_norm_capture_is_post_norm_pre_rope():
-    """Core faithfulness test: captured pre-RoPE K must equal the model's
-    OWN post-k_norm output reshaped (norm WAS applied), and must differ from
-    both the raw pre-norm k_proj reshape and the post-RoPE key (RoPE was NOT
-    applied at capture time)."""
     n_layers, n_kv, n_q, head_dim, T, hidden_size = 2, 4, 4, 8, 5, 16
     model, attn_modules = _fake_key_norm_model(n_layers, hidden_size, n_q, n_kv, head_dim)
     capture = PreRoPECapture(model)
@@ -324,9 +264,6 @@ def test_key_norm_capture_is_post_norm_pre_rope():
 
 
 def test_no_key_norm_capture_matches_k_proj_reshape_byte_identical_regression_guard():
-    """Regression guard: for a model with NO k_norm (Mistral-7B-v0.3 /
-    LLaMA-2-13B), PreRoPECapture must still hook k_proj directly and produce
-    output BYTE-IDENTICAL to before this change (torch.equal, not allclose)."""
     n_layers, n_kv, n_q, head_dim, T, hidden_size = 2, 2, 2, 8, 6, 16
     model, attn_modules = _fake_dense_model(n_layers, hidden_size, n_q, n_kv, head_dim)
     capture = PreRoPECapture(model)
@@ -355,11 +292,8 @@ def test_no_key_norm_capture_matches_k_proj_reshape_byte_identical_regression_gu
 
 
 def test_clip_qkv_is_mirrored_in_key_norm_capture():
-    """OLMoE's optional clip_qkv clamps K AFTER k_norm but before reshape/
-    RoPE, in the real forward -- our hook fires at k_norm's return, upstream
-    of that clamp, so it must replicate it."""
     n_layers, n_kv, n_q, head_dim, T, hidden_size = 1, 2, 2, 4, 5, 8
-    clip = 0.05  # small vs. randn-scale inputs -> the clamp visibly bites
+    clip = 0.05
     model, attn_modules = _fake_key_norm_model(
         n_layers, hidden_size, n_q, n_kv, head_dim, clip_qkv=clip
     )
@@ -390,10 +324,6 @@ def test_clip_qkv_is_mirrored_in_key_norm_capture():
 
 
 def test_q_norm_does_not_affect_captured_key():
-    """q_norm (here: q_norm_scale) only feeds the query branch. Varying it
-    on the SAME attention module (identical k_proj/k_norm weights) must
-    leave the captured K completely unchanged -- confirms by construction
-    that q_norm cannot leak into the cached key path."""
     n_layers, n_kv, n_q, head_dim, T, hidden_size = 1, 2, 2, 4, 5, 8
     model, attn_modules = _fake_key_norm_model(n_layers, hidden_size, n_q, n_kv, head_dim)
     attn = attn_modules[0]
@@ -422,9 +352,6 @@ def test_q_norm_does_not_affect_captured_key():
 
 
 def test_key_norm_width_mismatch_raises_runtime_error():
-    """A key-norm returning the WRONG (per-head) width is out of scope; the
-    hook must raise loudly rather than silently mis-reshape a mismatched
-    tensor."""
     n_layers, n_kv, n_q, head_dim, T, hidden_size = 1, 2, 2, 4, 3, 8
     model, attn_modules = _fake_key_norm_model(
         n_layers, hidden_size, n_q, n_kv, head_dim, bad_key_norm=True
@@ -444,9 +371,6 @@ def test_key_norm_width_mismatch_raises_runtime_error():
 
 
 def test_per_head_key_norm_4d_output_raises_runtime_error():
-    """Qwen3-style per-head key-norm returns a 4-D (B, T, n_kv, d_h) tensor.
-    The guard must reject it with the documented RuntimeError; without the
-    rank check it would die on a bare 3-tuple unpack (ValueError) instead."""
     n_kv, head_dim, T, hidden_size = 2, 4, 3, 8
     attn = _FakePerHeadKeyNormAttention(hidden_size, n_kv, head_dim, 0)
     model = _FakeCausalLM([_FakeLayer(attn)])
@@ -463,8 +387,6 @@ def test_per_head_key_norm_4d_output_raises_runtime_error():
 
 
 def test_detach_leaves_no_hooks_on_the_model():
-    """Cleanup contract: after detach() no forward hook of ours survives on
-    any k_norm (or k_proj) submodule, and detach() is safe to call twice."""
     n_layers, n_kv, n_q, head_dim, hidden_size = 3, 2, 2, 4, 8
     kn_model, kn_attn = _fake_key_norm_model(n_layers, hidden_size, n_q, n_kv, head_dim)
     dense_model, dense_attn = _fake_dense_model(n_layers, hidden_size, n_q, n_kv, head_dim)
@@ -479,7 +401,7 @@ def test_detach_leaves_no_hooks_on_the_model():
             len(getattr(a, hooked)._forward_hooks) == 1 for a in attn_modules
         ), f"{hooked} hook should be installed on every layer after attach()"
         capture.detach()
-        capture.detach()  # idempotent
+        capture.detach()
         for a in attn_modules:
             assert len(a.k_proj._forward_hooks) == 0
             if hooked == "k_norm":

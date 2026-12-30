@@ -1,20 +1,3 @@
-"""Drive `CompressedKVCache` with saved real KV tensors, no model.
-
-These tests load KV tensors extracted by `kv_extraction.KVExtractor` from
-Mistral-7B-v0.3 or LLaMA-2-13B and feed them to the cache via the manual
-injection API. No synthetic data — see CLAUDE.md (real-caches-only rule).
-
-Set the env var to point at a sample directory layout produced by
-`kv_extraction.storage.save_sample`:
-
-    export KV_SAMPLE_DIR=/path/to/wikitext2/seq1024/sample_0
-
-Each directory holds layer_XX_k_pre_rope.pt, layer_XX_k_post_rope.pt,
-layer_XX_v.pt and a metadata.json.
-
-Run: pytest tests/integration/test_compressed_cache_real_kv.py
-"""
-
 from __future__ import annotations
 
 import json
@@ -56,10 +39,6 @@ def _load_sample(sample_dir: Path) -> tuple[dict[int, dict[str, torch.Tensor]], 
 
 
 def _synthesise_cos_sin(seq_len: int, head_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """For tests-without-model, fabricate cos/sin matching the standard RoPE
-    parameterisation. Used only to round-trip the apply_rope_to_k path; the
-    reconstruction error metric is independent of these values.
-    """
     inv_freq = 1.0 / (10000 ** (torch.arange(0, head_dim, 2).float() / head_dim))
     t = torch.arange(seq_len).float()
     freqs = torch.einsum("i,j->ij", t, inv_freq)
@@ -82,14 +61,11 @@ def _make_cache_and_inject(
     cfg = CompressedCacheConfig(target_compression_ratio=ratio)
     cache = CompressedKVCache(cfg, model=None, attach=False)
 
-    # Inject prefill via the test API. KV tensors arrive as (n_kv, T, d_h);
-    # the cache expects (B, n_kv, T, d_h), so add batch dim.
     for i in sorted(layers.keys()):
         k_pre = layers[i]["k_pre_rope"].unsqueeze(0).float()
         v = layers[i]["v"].unsqueeze(0).float()
         cache.inject_prefill_layer(i, k_pre, v)
 
-    # Fabricated cos/sin for the apply-RoPE-to-K step in decode reconstruction.
     seq_len = next(iter(layers.values()))["k_pre_rope"].shape[-2]
     head_dim = next(iter(layers.values()))["k_pre_rope"].shape[-1]
     cos, sin = _synthesise_cos_sin(seq_len, head_dim)
@@ -113,13 +89,10 @@ def test_round_trip_at_ratio_2() -> None:
           f"bytes={stats['compressed_bytes']}/{stats['original_bytes']}  "
           f"groups={len(stats['groups'])}")
 
-    # Reconstruct each layer's pre-RoPE K and V via the same internal path
-    # the decode loop uses, then measure relative Frobenius error against
-    # the original pre-RoPE K and original V.
     rel_errors_k = []
     rel_errors_v = []
     for i in sorted(layers.keys()):
-        k_pre_recon, v_recon = cache._reconstruct_layer(i)  # (1, n_kv, T, d_h)
+        k_pre_recon, v_recon = cache._reconstruct_layer(i)
         k_pre_orig = layers[i]["k_pre_rope"].unsqueeze(0).float()
         v_orig = layers[i]["v"].unsqueeze(0).float()
         rel_errors_k.append(_rel_frob(k_pre_orig, k_pre_recon.float()))
@@ -132,7 +105,6 @@ def test_round_trip_at_ratio_2() -> None:
     print(f"  rel_err_K: mean={mean_k:.4f}  max={max_k:.4f}")
     print(f"  rel_err_V: mean={mean_v:.4f}  max={max_v:.4f}")
 
-    # At ratio 2.0, mean per-layer relative Frobenius should be small for both K and V.
     assert mean_k < 0.15, f"K mean rel err too high at 2x: {mean_k:.4f}"
     assert mean_v < 0.15, f"V mean rel err too high at 2x: {mean_v:.4f}"
     assert 1.5 <= stats["compression_ratio"] <= 2.5, (
@@ -162,7 +134,6 @@ def test_ratio_monotone_error() -> None:
         print(f"  ratio={ratio:.1f}x  achieved={cache.last_compression_ratio:.3f}x  "
               f"mean_err={mean_combined:.4f}")
 
-    # Soft monotonicity: tighter budget -> not-lower error.
     assert errors_by_ratio[2.0] <= errors_by_ratio[4.0] + 1e-3, (
         f"error not monotone 2x->4x: {errors_by_ratio}"
     )
@@ -183,7 +154,6 @@ def test_seq_length_accounting() -> None:
         f"get_seq_length mismatch: got {cache.get_seq_length(0)}, expected {T_prefill}"
     )
 
-    # Simulate one decode step on layer 0 only.
     n_kv = next(iter(layers.values()))["k_pre_rope"].shape[0]
     head_dim = next(iter(layers.values()))["k_pre_rope"].shape[-1]
     new_k = torch.zeros(1, n_kv, 1, head_dim)

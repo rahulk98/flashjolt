@@ -1,16 +1,3 @@
-"""Command-line entry point for flashjolt: load a HF causal LM, compress its
-KV cache, and generate one completion.
-
-    flashjolt --model <hf-id-or-path> --prompt "..." [--ratio 4.0]
-              [--fused off|auto|require] [--max-new-tokens 64]
-              [--dtype auto|float32|bfloat16|float16] [--device auto|cpu|cuda]
-
-`transformers` is an optional dependency of the core `flashjolt` package
-(only this CLI and any user script that constructs a model needs it) -- see
-`generation.py`'s module docstring. Missing it here prints an actionable
-install hint and exits 2 rather than raising a raw ImportError traceback.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -36,7 +23,10 @@ def _resolve_dtype(requested: str, device):
 
 
 def _parse_args(argv) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="flashjolt", description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="flashjolt",
+        description="Load a HuggingFace causal LM, compress its KV cache with JoLT, and generate a completion.",
+    )
     parser.add_argument("--model", required=True, help="HF model id or local path")
     parser.add_argument("--prompt", required=True, help="Prompt text to generate a continuation for")
     parser.add_argument("--ratio", type=float, default=4.0, help="Target KV compression ratio")
@@ -98,6 +88,8 @@ def main(argv: list[str] | None = None) -> int:
     print(result.text)
     print("---")
     print(f"attention_path: {result.attention_path}")
+    if result.engine:
+        print(f"engine: {result.engine}")
     if result.fallback_reason:
         print(f"fallback_reason: {result.fallback_reason}")
     print(f"compression_ratio: {result.compression_ratio}")
